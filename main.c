@@ -9,6 +9,7 @@
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 static int run_command(char *args[], int input, int output) {
@@ -261,46 +262,50 @@ static int run_on_host(char *host, const struct job *job) {
 	return run_remote(host, job->args, STDIN_FILENO, STDOUT_FILENO);
 }
 
-/* Share the next slot across invocations, locking only while picking a host. */
-static int next_slot(const char *hosts, int count) {
-	if (count == 1)
-		return 0;
-
+static int open_state(const char *kind, const char *key_text) {
 	const char *dir = getenv("XDG_RUNTIME_DIR");
 	if (!dir || !*dir)
 		dir = getenv("HOME");
 	if (!dir || !*dir) {
-		fprintf(stderr, "Set XDG_RUNTIME_DIR or HOME for host rotation\n");
+		fprintf(stderr, "Set XDG_RUNTIME_DIR or HOME for host scheduling\n");
 		return -1;
 	}
 
 	unsigned long key = 5381;
-	for (const unsigned char *p = (const unsigned char *)hosts; *p; p++)
+	for (const unsigned char *p = (const unsigned char *)key_text; *p; p++)
 		key = key * 33 + *p;
 
 	char path[PATH_MAX];
-	int length = snprintf(path, sizeof(path), "%s/.distx-%lx", dir, key);
+	int length = snprintf(path, sizeof(path), "%s/.distx-%s-%lx", dir, kind, key);
 	if (length < 0 || length >= PATH_MAX) {
-		fprintf(stderr, "Host rotation path too long\n");
+		fprintf(stderr, "Host scheduling path too long\n");
 		return -1;
 	}
 
-	int fd = open(path, O_RDWR | O_CREAT | O_NOFOLLOW, 0600);
-	if (fd < 0) {
+	int fd = open(path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+	if (fd < 0)
 		perror(path);
-		return -1;
-	}
+	return fd;
+}
 
+/* Keep weighted rotation as the preference when multiple hosts are free. */
+static int next_slot(const char *hosts, int count) {
+	if (count == 1)
+		return 0;
+
+	int fd = open_state("rotation", hosts);
+	if (fd < 0)
+		return -1;
 	unsigned int slot = 0;
 	if (flock(fd, LOCK_EX) < 0 || read(fd, &slot, sizeof(slot)) < 0) {
-		perror(path);
+		perror("host rotation");
 		close(fd);
 		return -1;
 	}
 	slot %= count;
 	unsigned int next = (slot + 1) % count;
 	if (pwrite(fd, &next, sizeof(next), 0) != sizeof(next)) {
-		perror(path);
+		perror("host rotation");
 		close(fd);
 		return -1;
 	}
@@ -315,6 +320,28 @@ static int gcd(int a, int b) {
 		b = remainder;
 	}
 	return a;
+}
+
+enum { HOST_BUSY = -2 };
+
+/* Each byte represents one slot. Closing the file releases the reservation. */
+static int reserve_slot(const char *host, int slots) {
+	int fd = open_state("slots", host);
+	if (fd < 0)
+		return -1;
+
+	struct flock lock = {.l_type = F_WRLCK, .l_whence = SEEK_SET, .l_len = 1};
+	for (lock.l_start = 0; lock.l_start < slots; lock.l_start++) {
+		if (fcntl(fd, F_SETLK, &lock) == 0)
+			return fd;
+		if (errno != EAGAIN && errno != EACCES) {
+			perror("reserve slot");
+			close(fd);
+			return -1;
+		}
+	}
+	close(fd);
+	return HOST_BUSY;
 }
 
 static int run_from_hosts(const char *hosts, const struct job *job) {
@@ -358,12 +385,12 @@ static int run_from_hosts(const char *hosts, const struct job *job) {
 			errno = 0;
 			weight = strtol(suffix, &end, 10);
 			if (errno || *suffix == '+' || *end || weight < 1) {
-				fprintf(stderr, "Invalid DISTX_HOSTS weight: %s\n", suffix);
+				fprintf(stderr, "Invalid DISTX_HOSTS slot count: %s\n", suffix);
 				goto cleanup;
 			}
 		}
 		if (weight > INT_MAX - total) {
-			fprintf(stderr, "Total DISTX_HOSTS weight exceeds %d\n", INT_MAX);
+			fprintf(stderr, "Total DISTX_HOSTS slots exceed %d\n", INT_MAX);
 			goto cleanup;
 		}
 		if (!*host || *host == '-') {
@@ -381,13 +408,26 @@ static int run_from_hosts(const char *hosts, const struct job *job) {
 	if (slot < 0)
 		goto cleanup;
 
-	for (size_t i = 0; i < count; i++) {
-		int slots = workers[i].weight / divisor;
-		if (slot < slots) {
-			status = run_on_host(workers[i].host, job);
-			break;
+	size_t start = 0;
+	while (slot >= workers[start].weight / divisor) {
+		slot -= workers[start].weight / divisor;
+		start++;
+	}
+
+	for (;;) {
+		for (size_t i = 0; i < count; i++) {
+			struct worker *worker = &workers[(start + i) % count];
+			int fd = reserve_slot(worker->host, worker->weight);
+			if (fd == HOST_BUSY)
+				continue;
+			if (fd < 0)
+				goto cleanup;
+			status = run_on_host(worker->host, job);
+			close(fd);
+			goto cleanup;
 		}
-		slot -= slots;
+		/* All hosts are busy. Retry without holding any reservations. */
+		nanosleep(&(struct timespec){.tv_nsec = 10000000}, NULL);
 	}
 
 cleanup:
@@ -417,7 +457,7 @@ int main(int argc, char *argv[]) {
 			"\nEnvironment:\n"
 			"  DISTX_REMOTE_CC  Preprocess locally and use this remote C compiler\n"
 			"  DISTX_HOST     Default host unless --host is given\n"
-			"  DISTX_HOSTS    Rotate through host[/weight] entries (default weight 1)\n"
+			"  DISTX_HOSTS    Use available host[/slots] entries (default 1 per host)\n"
 			"                 Example: DISTX_HOSTS=\"localhost/4 foo/8\"");
 		return 0;
 	}
