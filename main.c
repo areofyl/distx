@@ -75,6 +75,24 @@ static int run_remote(char *host, char *args[], int input, int output) {
 	return status;
 }
 
+static int preprocess(char *args[], int count, int dst, int output) {
+	char **local = calloc(count + 1, sizeof(*local));
+	if (!local) {
+		perror("calloc");
+		return 1;
+	}
+	for (int i = 0; i < count; i++)
+		local[i] = strcmp(args[i], "-c") == 0 ? "-E" : args[i];
+	local[dst] = "-";
+	int status = run_command(local, STDIN_FILENO, output);
+	free(local);
+	if (!status && lseek(output, 0, SEEK_SET) < 0) {
+		perror("lseek");
+		return 1;
+	}
+	return status;
+}
+
 static int compile_remote(char *host, char *args[], int count, int src, int dst) {
 	const char *source = args[src];
 	const char *target = args[dst];
@@ -93,6 +111,8 @@ static int compile_remote(char *host, char *args[], int count, int src, int dst)
 
 	/* Keep the previous object intact until SSH and the compiler both succeed. */
 	int status = 1;
+	FILE *preprocessed = NULL;
+	char *compiler = getenv("DISTX_REMOTE_CC");
 	struct stat in, out;
 	if (fstat(input, &in) < 0) {
 		perror(source);
@@ -107,6 +127,21 @@ static int compile_remote(char *host, char *args[], int count, int src, int dst)
 		perror(target);
 		goto done;
 	}
+	if (compiler && *compiler) {
+		preprocessed = tmpfile();
+		if (!preprocessed) {
+			perror("tmpfile");
+			goto done;
+		}
+		int result = preprocess(args, count, dst, fileno(preprocessed));
+		if (result) {
+			status = result;
+			goto done;
+		}
+		/* The .i suffix tells the remote compiler the source is preprocessed. */
+		name = "source.i";
+	}
+
 	char temp[PATH_MAX];
 	int length = snprintf(temp, sizeof(temp), "%s.distx-XXXXXX", target);
 	if (length < 0 || length >= PATH_MAX) {
@@ -132,12 +167,11 @@ static int compile_remote(char *host, char *args[], int count, int src, int dst)
 	if (remote) {
 		memcpy(remote, wrapper, sizeof(wrapper));
 		memcpy(remote + prefix, args, count * sizeof(*args));
-		char *compiler = getenv("DISTX_REMOTE_CC");
-		if (compiler && *compiler)
+		if (preprocessed)
 			remote[prefix] = compiler;
 		remote[prefix + src] = name;
 		remote[prefix + dst] = "result.o";
-		status = run_remote(host, remote, input, output);
+		status = run_remote(host, remote, preprocessed ? fileno(preprocessed) : input, output);
 		free(remote);
 	} else {
 		perror("calloc");
@@ -157,6 +191,8 @@ static int compile_remote(char *host, char *args[], int count, int src, int dst)
 	if (status)
 		unlink(temp);
 done:
+	if (preprocessed)
+		fclose(preprocessed);
 	close(input);
 	return status;
 }
@@ -345,7 +381,7 @@ int main(int argc, char *argv[]) {
 			"\nRemote C compilation:\n"
 			"  cc -c file.c -o file.o  Send one source and save the object locally\n"
 			"\nEnvironment:\n"
-			"  DISTX_REMOTE_CC  Override the compiler for remote C object builds\n"
+			"  DISTX_REMOTE_CC  Preprocess locally and use this remote C compiler\n"
 			"  DISTX_HOST     Default host unless --host is given\n"
 			"  DISTX_HOSTS    Rotate through host[/weight] entries (default weight 1)\n"
 			"                 Example: DISTX_HOSTS=\"localhost/4 foo/8\"");
