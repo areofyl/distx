@@ -1,10 +1,11 @@
 #include <stdio.h>
+#include <string.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 int main(int argc, char *argv[]) {
-	if (argc < 2) {
-		fprintf(stderr, "Usage: %s <command> [args...]\n", argv[0]);
+	if (argc < 3 || strcmp(argv[1], "run") != 0) {
+		fprintf(stderr, "Usage: %s run <command> [args...]\n", argv[0]);
 		return 1;
 	}
 
@@ -16,7 +17,7 @@ int main(int argc, char *argv[]) {
 	}
 
 	if (pid == 0) {
-		execvp(argv[1], &argv[1]);
+		execvp(argv[2], &argv[2]);
 		perror("execvp");
 		_exit(1);
 	}
