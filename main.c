@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include <fcntl.h>
 #include <limits.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -66,7 +67,9 @@ static int run_remote(char *host, char *args[]) {
 	return status;
 }
 
-static int run_on_host(char *host, char *args[]) {
+static int run_on_host(char *host, char *args[], bool verbose) {
+	if (verbose)
+		fprintf(stderr, "[distx] Executing on %s\n", host);
 	if (strcmp(host, "localhost") == 0)
 		return run_command(args);
 	return run_remote(host, args);
@@ -119,9 +122,9 @@ static int next_slot(const char *hosts, int count) {
 	return slot;
 }
 
-static int run_from_hosts(const char *hosts, char *args[]) {
+static int run_from_hosts(const char *hosts, char *args[], bool verbose) {
 	if (!hosts)
-		return run_command(args);
+		return run_on_host("localhost", args, verbose);
 
 	const char *whitespace = " \t\n\r\v\f";
 	int count = 0;
@@ -136,7 +139,7 @@ static int run_from_hosts(const char *hosts, char *args[]) {
 		p += strspn(p, whitespace);
 	}
 	if (!count)
-		return run_command(args);
+		return run_on_host("localhost", args, verbose);
 
 	int slot = next_slot(hosts, count);
 	if (slot < 0)
@@ -151,18 +154,24 @@ static int run_from_hosts(const char *hosts, char *args[]) {
 	for (int i = 0; i < slot; i++)
 		host = strtok(NULL, whitespace);
 
-	int status = run_on_host(host, args);
+	int status = run_on_host(host, args, verbose);
 	free(list);
 	return status;
 }
 
+static int usage(const char *program) {
+	fprintf(stderr, "Usage: %s run [--verbose] [--host <host>] <command> [args...]\n", program);
+	return 1;
+}
+
 int main(int argc, char *argv[]) {
 	if (argc == 2 && strcmp(argv[1], "--help") == 0) {
-		puts("Usage: distx run [--host <host>] <command> [args...]\n"
+		puts("Usage: distx run [--verbose] [--host <host>] <command> [args...]\n"
 			"\nCommands:\n"
 			"  run        Execute a command\n"
 			"\nOptions:\n"
 			"  --host <host>  Run via SSH or use localhost to run locally\n"
+			"  --verbose      Print the selected host to stderr\n"
 			"  --help         Show help\n"
 			"  --version      Show version\n"
 			"\nEnvironment:\n"
@@ -177,27 +186,37 @@ int main(int argc, char *argv[]) {
 		return 0;
 	}
 
-	if (argc < 3 || strcmp(argv[1], "run") != 0) {
-		fprintf(stderr, "Usage: %s run [--host <host>] <command> [args...]\n", argv[0]);
-		return 1;
-	}
+	if (argc < 3 || strcmp(argv[1], "run") != 0)
+		return usage(argv[0]);
 
-	if (strcmp(argv[2], "--host") == 0) {
-		if (argc < 5 || argv[3][0] == '\0' || argv[3][0] == '-') {
-			fprintf(stderr, "Usage: %s run --host <host> <command> [args...]\n", argv[0]);
-			return 1;
+	bool verbose = false;
+	char *host = NULL;
+	int i = 2;
+	while (i < argc) {
+		if (strcmp(argv[i], "--verbose") == 0) {
+			verbose = true;
+			i++;
+		} else if (strcmp(argv[i], "--host") == 0) {
+			if (host || i + 1 >= argc || !argv[i + 1][0] || argv[i + 1][0] == '-')
+				return usage(argv[0]);
+			host = argv[i + 1];
+			i += 2;
+		} else {
+			break;
 		}
-		return run_on_host(argv[3], &argv[4]);
 	}
+	if (i == argc)
+		return usage(argv[0]);
 
-	char *host = getenv("DISTX_HOST");
+	if (!host)
+		host = getenv("DISTX_HOST");
 	if (host && *host) {
 		if (*host == '-') {
 			fprintf(stderr, "Invalid DISTX_HOST: host cannot start with '-'\n");
 			return 1;
 		}
-		return run_on_host(host, &argv[2]);
+		return run_on_host(host, &argv[i], verbose);
 	}
 
-	return run_from_hosts(getenv("DISTX_HOSTS"), &argv[2]);
+	return run_from_hosts(getenv("DISTX_HOSTS"), &argv[i], verbose);
 }
