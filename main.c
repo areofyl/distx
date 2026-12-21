@@ -4,6 +4,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -602,8 +603,84 @@ static int run_worker(void) {
 	return ferror(stdin) ? 1 : 0;
 }
 
+static bool exchange(int request, int response, const char *command, const char *expected) {
+	size_t length = strlen(command);
+	if (write(request, command, length) != (ssize_t)length) {
+		perror("worker request");
+		return false;
+	}
+	for (const char *p = expected; *p; p++) {
+		char c;
+		if (read(response, &c, 1) != 1 || c != *p) {
+			fprintf(stderr, "[distx] Missing or invalid worker response, expected %s", expected);
+			return false;
+		}
+	}
+	return true;
+}
+
+static int ping_worker(char *host, int count) {
+	int request[2], response[2];
+	if (pipe(request) < 0 || pipe(response) < 0) {
+		perror("pipe");
+		return 1;
+	}
+
+	pid_t pid = fork();
+	if (pid < 0) {
+		perror("fork");
+		return 1;
+	}
+	if (pid == 0) {
+		close(request[1]);
+		close(response[0]);
+		if (dup2(request[0], STDIN_FILENO) < 0 || dup2(response[1], STDOUT_FILENO) < 0) {
+			perror("dup2");
+			_exit(1);
+		}
+		close(request[0]);
+		close(response[1]);
+		if (strcmp(host, "localhost") == 0)
+			_exit(run_worker());
+		execlp("ssh", "ssh", "-T", "--", host,
+			"if command -v distx >/dev/null; then exec distx worker; "
+			"else exec \"$HOME/.local/bin/distx\" worker; fi", (char *)NULL);
+		perror("ssh");
+		_exit(1);
+	}
+
+	close(request[0]);
+	close(response[1]);
+	signal(SIGPIPE, SIG_IGN);
+	bool ok = true;
+	for (int i = 0; i < count; i++) {
+		double start = now_ms();
+		ok = exchange(request[1], response[0], "PING\n", "PONG\n");
+		if (!ok)
+			break;
+		double elapsed = now_ms() - start;
+		if (!i)
+			printf("[distx] Connected to %s\n", host);
+		printf("[distx] PONG %.2f ms%s\n", elapsed, i ? "" : " (includes startup)");
+		fflush(stdout);
+	}
+	if (ok)
+		ok = exchange(request[1], response[0], "QUIT\n", "BYE\n");
+	close(request[1]);
+	close(response[0]);
+	int status;
+	if (waitpid(pid, &status, 0) < 0) {
+		perror("waitpid");
+		return 1;
+	}
+	if (WIFEXITED(status) && WEXITSTATUS(status))
+		return WEXITSTATUS(status);
+	return ok && WIFEXITED(status) ? 0 : 1;
+}
+
 static int usage(const char *program) {
 	fprintf(stderr, "Usage: %s run [--verbose] [--profile] [--host <host>] <command> [args...]\n", program);
+	fprintf(stderr, "       %s ping <host> [-c count]\n", program);
 	fprintf(stderr, "       %s worker\n", program);
 	return 1;
 }
@@ -611,9 +688,11 @@ static int usage(const char *program) {
 int main(int argc, char *argv[]) {
 	if (argc == 2 && strcmp(argv[1], "--help") == 0) {
 		puts("Usage: distx run [--verbose] [--profile] [--host <host>] <command> [args...]\n"
+			"       distx ping <host> [-c count]\n"
 			"       distx worker\n"
 			"\nCommands:\n"
 			"  run        Execute a command\n"
+			"  ping       Measure worker round trips in one session (default 1)\n"
 			"  worker     Read PING or QUIT lines from stdin and reply on stdout\n"
 			"\nOptions:\n"
 			"  --host <host>  Run via SSH or use localhost to run locally\n"
@@ -640,6 +719,21 @@ int main(int argc, char *argv[]) {
 
 	if (argc == 2 && strcmp(argv[1], "worker") == 0)
 		return run_worker();
+
+	if (argc >= 3 && !strcmp(argv[1], "ping")) {
+		if (!*argv[2] || argv[2][0] == '-')
+			return usage(argv[0]);
+		if (argc == 3)
+			return ping_worker(argv[2], 1);
+		if (argc != 5 || strcmp(argv[3], "-c"))
+			return usage(argv[0]);
+		char *end;
+		errno = 0;
+		long count = strtol(argv[4], &end, 10);
+		if (errno || *end || count < 1 || count > INT_MAX)
+			return usage(argv[0]);
+		return ping_worker(argv[2], count);
+	}
 
 	if (argc < 3 || strcmp(argv[1], "run") != 0)
 		return usage(argv[0]);
