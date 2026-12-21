@@ -1,6 +1,7 @@
 #ifndef __OpenBSD__
 #define _POSIX_C_SOURCE 200809L
 #endif
+#include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -582,7 +583,7 @@ cleanup:
 }
 
 /* Keep command stdin separate from the worker's control channel. */
-static int worker_exec(char **args, bool framed, bool separate_errors) {
+static int worker_exec(char **args, bool framed, bool separate_errors, int input) {
 	int output[2];
 	if (pipe(output) < 0) {
 		perror("pipe");
@@ -598,7 +599,8 @@ static int worker_exec(char **args, bool framed, bool separate_errors) {
 	pid_t pid = fork();
 	if (pid == 0) {
 		close(output[0]);
-		int input = open("/dev/null", O_RDONLY);
+		if (input < 0)
+			input = open("/dev/null", O_RDONLY);
 		if (input < 0 || dup2(input, STDIN_FILENO) < 0 || dup2(output[1], STDOUT_FILENO) < 0) {
 			perror("worker redirection");
 			_exit(1);
@@ -659,9 +661,32 @@ static int worker_exec(char **args, bool framed, bool separate_errors) {
 }
 
 #define MAX_REQUEST (1024 * 1024)
+#define INPUT_CHUNK 16384
+
+/* EXECI adds binary chunks with 16-bit network-order lengths, ending in zero.
+ * Spool before executing so an early exit cannot desynchronize the session. */
+static bool receive_input(FILE **input) {
+	char buffer[INPUT_CHUNK];
+	for (;;) {
+		uint16_t size;
+		if (fread(&size, sizeof(size), 1, stdin) != 1)
+			return false;
+		size_t n = ntohs(size);
+		if (!n)
+			return !*input || fseek(*input, 0, SEEK_SET) == 0;
+		if (n > sizeof(buffer) || fread(buffer, 1, n, stdin) != n)
+			return false;
+		if (!*input)
+			*input = tmpfile();
+		if (!*input || fwrite(buffer, 1, n, *input) != n) {
+			perror("worker stdin");
+			return false;
+		}
+	}
+}
 
 /* EXECV carries NUL-terminated arguments. No shell expansion or quoting. */
-static bool worker_execv(const char *size, bool session) {
+static bool worker_execv(const char *size, bool session, bool with_input) {
 	char *end;
 	unsigned long length = strtoul(size, &end, 10);
 	if (*end || !length || length > MAX_REQUEST)
@@ -669,9 +694,12 @@ static bool worker_execv(const char *size, bool session) {
 	char *data = malloc(length);
 	if (!data)
 		return false;
+	FILE *input = NULL;
 	bool ok = false;
 	if (puts("READY") == EOF || fflush(stdout) == EOF ||
 		fread(data, 1, length, stdin) != length || data[length - 1] != '\0')
+		goto done;
+	if (with_input && !receive_input(&input))
 		goto done;
 
 	size_t count = 0;
@@ -685,10 +713,12 @@ static bool worker_execv(const char *size, bool session) {
 		args[i] = next;
 		next += strlen(next) + 1;
 	}
-	printf("EXIT %d\n", worker_exec(args, true, session));
+	printf("EXIT %d\n", worker_exec(args, true, session, input ? fileno(input) : -1));
 	free(args);
 	ok = true;
 done:
+	if (input)
+		fclose(input);
 	free(data);
 	return ok;
 }
@@ -717,8 +747,8 @@ static int run_worker(void) {
 			puts("READY");
 		} else if (!strcmp(line, "PING")) {
 			puts("PONG");
-		} else if (!strncmp(line, "EXECV ", 6)) {
-			if (!worker_execv(line + 6, session))
+		} else if (!strncmp(line, "EXECV ", 6) || !strncmp(line, "EXECI ", 6)) {
+			if (!worker_execv(line + 6, session, line[4] == 'I'))
 				return 1;
 		} else if (!strncmp(line, "EXEC ", 5)) {
 			char *args[2049];
@@ -727,7 +757,7 @@ static int run_worker(void) {
 				args[count++] = word;
 			args[count] = NULL;
 			if (count)
-				printf("EXIT %d\n", worker_exec(args, false, false));
+				printf("EXIT %d\n", worker_exec(args, false, false, -1));
 			else
 				puts("ERR missing command");
 		} else {
@@ -755,6 +785,38 @@ static bool exchange(int request, int response, const char *command, const char 
 	return true;
 }
 
+static bool write_all(int fd, const void *data, size_t length) {
+	const char *p = data;
+	while (length) {
+		ssize_t n = write(fd, p, length);
+		if (n < 0 && errno == EINTR)
+			continue;
+		if (n <= 0)
+			return false;
+		p += n;
+		length -= n;
+	}
+	return true;
+}
+
+static bool send_input(int fd) {
+	char buffer[INPUT_CHUNK];
+	for (;;) {
+		ssize_t n = read(STDIN_FILENO, buffer, sizeof(buffer));
+		if (n < 0 && errno == EINTR)
+			continue;
+		if (n < 0) {
+			perror("stdin");
+			return false;
+		}
+		uint16_t size = htons((uint16_t)n);
+		if (!write_all(fd, &size, sizeof(size)) || !write_all(fd, buffer, n))
+			return false;
+		if (!n)
+			return true;
+	}
+}
+
 static bool execute_request(int request, int response, char **args, int *result) {
 	size_t length = 0;
 	for (int i = 0; args[i]; i++)
@@ -764,20 +826,16 @@ static bool execute_request(int request, int response, char **args, int *result)
 		return false;
 	}
 	char header[64];
-	snprintf(header, sizeof(header), "EXECV %zu\n", length);
+	bool with_input = !isatty(STDIN_FILENO);
+	snprintf(header, sizeof(header), "%s %zu\n", with_input ? "EXECI" : "EXECV", length);
 	if (!exchange(request, response, header, "READY\n"))
 		return false;
 	for (int i = 0; args[i]; i++) {
-		const char *p = args[i];
-		size_t left = strlen(p) + 1;
-		while (left) {
-			ssize_t n = write(request, p, left);
-			if (n <= 0)
-				return false;
-			left -= n;
-			p += n;
-		}
+		if (!write_all(request, args[i], strlen(args[i]) + 1))
+			return false;
 	}
+	if (with_input && !send_input(request))
+		return false;
 
 	for (;;) {
 		size_t i = 0;
@@ -1106,9 +1164,9 @@ int main(int argc, char *argv[]) {
 			"  run        Execute a command\n"
 			"  connect    Keep a worker session open for exec and ping\n"
 			"  disconnect Close the session after the current command\n"
-			"  exec       Execute a command through a worker (no stdin)\n"
+			"  exec       Run a worker command with piped or redirected stdin\n"
 			"  ping       Measure worker round trips in one session (default 1)\n"
-			"  worker     Serve PING, EXEC, EXECV and QUIT on stdin\n"
+			"  worker     Serve PING, EXEC, EXECV, EXECI and QUIT on stdin\n"
 			"\nOptions:\n"
 			"  --host <host>  Run via SSH or use localhost to run locally\n"
 			"  --verbose      Print the selected host to stderr\n"
