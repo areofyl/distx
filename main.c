@@ -27,12 +27,13 @@ static int run_command(char *args[]) {
 
 int main(int argc, char *argv[]) {
 	if (argc == 2 && strcmp(argv[1], "--help") == 0) {
-		puts("Usage: distx run <command> [args...]\n"
+		puts("Usage: distx run [--host <host>] <command> [args...]\n"
 			"\nCommands:\n"
 			"  run        Execute a command\n"
 			"\nOptions:\n"
-			"  --help     Show help\n"
-			"  --version  Show version");
+			"  --host <host>  Print the selected host and exit\n"
+			"  --help         Show help\n"
+			"  --version      Show version");
 		return 0;
 	}
 
@@ -42,8 +43,17 @@ int main(int argc, char *argv[]) {
 	}
 
 	if (argc < 3 || strcmp(argv[1], "run") != 0) {
-		fprintf(stderr, "Usage: %s run <command> [args...]\n", argv[0]);
+		fprintf(stderr, "Usage: %s run [--host <host>] <command> [args...]\n", argv[0]);
 		return 1;
+	}
+
+	if (strcmp(argv[2], "--host") == 0) {
+		if (argc < 5 || argv[3][0] == '\0' || argv[3][0] == '-') {
+			fprintf(stderr, "Usage: %s run --host <host> <command> [args...]\n", argv[0]);
+			return 1;
+		}
+		printf("Selected host: %s\n", argv[3]);
+		return 0;
 	}
 
 	return run_command(&argv[2]);
