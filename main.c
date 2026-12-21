@@ -3,6 +3,28 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+static int run_command(char *args[]) {
+	pid_t pid = fork();
+
+	if (pid < 0) {
+		perror("fork");
+		return 1;
+	}
+
+	if (pid == 0) {
+		execvp(args[0], args);
+		perror("execvp");
+		_exit(1);
+	}
+
+	int status;
+	if (waitpid(pid, &status, 0) < 0) {
+		perror("waitpid");
+		return 1;
+	}
+	return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+}
+
 int main(int argc, char *argv[]) {
 	if (argc == 2 && strcmp(argv[1], "--help") == 0) {
 		puts("Usage: distx run <command> [args...]\n"
@@ -24,23 +46,5 @@ int main(int argc, char *argv[]) {
 		return 1;
 	}
 
-	pid_t pid = fork();
-
-	if (pid < 0) {
-		perror("fork");
-		return 1;
-	}
-
-	if (pid == 0) {
-		execvp(argv[2], &argv[2]);
-		perror("execvp");
-		_exit(1);
-	}
-
-	int status;
-	if (waitpid(pid, &status, 0) < 0) {
-		perror("waitpid");
-		return 1;
-	}
-	return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+	return run_command(&argv[2]);
 }
