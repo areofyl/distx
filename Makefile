@@ -1,8 +1,11 @@
 CFLAGS ?= -Wall -Wextra
 
-distx: main.c
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ $< $(LDLIBS)
+distx: main.o
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $< $(LDLIBS)
+
+main.o: main.c
+	$(CC) $(CPPFLAGS) $(CFLAGS) -c $< -o $@
 
 .PHONY: clean
 clean:
-	$(RM) distx
+	$(RM) distx main.o
