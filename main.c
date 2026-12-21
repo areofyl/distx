@@ -132,6 +132,9 @@ static int compile_remote(char *host, char *args[], int count, int src, int dst)
 	if (remote) {
 		memcpy(remote, wrapper, sizeof(wrapper));
 		memcpy(remote + prefix, args, count * sizeof(*args));
+		char *compiler = getenv("DISTX_REMOTE_CC");
+		if (compiler && *compiler)
+			remote[prefix] = compiler;
 		remote[prefix + src] = name;
 		remote[prefix + dst] = "result.o";
 		status = run_remote(host, remote, input, output);
@@ -342,6 +345,7 @@ int main(int argc, char *argv[]) {
 			"\nRemote C compilation:\n"
 			"  cc -c file.c -o file.o  Send one source and save the object locally\n"
 			"\nEnvironment:\n"
+			"  DISTX_REMOTE_CC  Override the compiler for remote C object builds\n"
 			"  DISTX_HOST     Default host unless --host is given\n"
 			"  DISTX_HOSTS    Rotate through host[/weight] entries (default weight 1)\n"
 			"                 Example: DISTX_HOSTS=\"localhost/4 foo/8\"");
