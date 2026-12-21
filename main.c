@@ -7,10 +7,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
-static int run_command(char *args[]) {
+static int run_command(char *args[], int input, int output) {
 	pid_t pid = fork();
 
 	if (pid < 0) {
@@ -19,6 +20,11 @@ static int run_command(char *args[]) {
 	}
 
 	if (pid == 0) {
+		if ((input != STDIN_FILENO && dup2(input, STDIN_FILENO) < 0) ||
+			(output != STDOUT_FILENO && dup2(output, STDOUT_FILENO) < 0)) {
+			perror("dup2");
+			_exit(1);
+		}
 		execvp(args[0], args);
 		perror("execvp");
 		_exit(1);
@@ -32,7 +38,7 @@ static int run_command(char *args[]) {
 	return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
 }
 
-static int run_remote(char *host, char *args[]) {
+static int run_remote(char *host, char *args[], int input, int output) {
 	/* SSH sends one command string to the remote shell. Quote each argument. */
 	size_t size = 0;
 	for (int i = 0; args[i]; i++) {
@@ -63,8 +69,92 @@ static int run_remote(char *host, char *args[]) {
 	*out = '\0';
 
 	char *ssh_args[] = {"ssh", "--", host, command, NULL};
-	int status = run_command(ssh_args);
+	char *binary_args[] = {"ssh", "-T", "--", host, command, NULL};
+	int status = run_command(output == STDOUT_FILENO ? ssh_args : binary_args, input, output);
 	free(command);
+	return status;
+}
+
+static int compile_remote(char *host, char *args[], int count, int src, int dst) {
+	const char *source = args[src];
+	const char *target = args[dst];
+	char *name = strrchr(args[src], '/');
+	name = name ? name + 1 : args[src];
+	if (*name == '-' || *name == '@') {
+		fprintf(stderr, "Unsupported source filename: %s\n", name);
+		return 1;
+	}
+
+	int input = open(source, O_RDONLY | O_CLOEXEC);
+	if (input < 0) {
+		perror(source);
+		return 1;
+	}
+
+	/* Keep the previous object intact until SSH and the compiler both succeed. */
+	int status = 1;
+	struct stat in, out;
+	if (fstat(input, &in) < 0) {
+		perror(source);
+		goto done;
+	}
+	if (lstat(target, &out) == 0) {
+		if (!S_ISREG(out.st_mode) || (in.st_dev == out.st_dev && in.st_ino == out.st_ino)) {
+			fprintf(stderr, "Refusing to overwrite %s\n", target);
+			goto done;
+		}
+	} else if (errno != ENOENT) {
+		perror(target);
+		goto done;
+	}
+	char temp[PATH_MAX];
+	int length = snprintf(temp, sizeof(temp), "%s.distx-XXXXXX", target);
+	if (length < 0 || length >= PATH_MAX) {
+		fprintf(stderr, "Output path too long\n");
+		goto done;
+	}
+	int output = mkstemp(temp);
+	if (output < 0) {
+		perror(temp);
+		goto done;
+	}
+
+	/* Send the source on stdin and reserve stdout for the binary object. */
+	char *wrapper[] = {
+		"sh", "-c",
+		"set -e; dir=$(mktemp -d /tmp/distx.XXXXXXXXXX); "
+		"trap 'rm -rf \"$dir\"' EXIT; cd \"$dir\"; "
+		"cat > \"./$1\"; shift; \"$@\" >&2; cat result.o",
+		"distx", name
+	};
+	size_t prefix = sizeof(wrapper) / sizeof(wrapper[0]);
+	char **remote = calloc(prefix + count + 1, sizeof(*remote));
+	if (remote) {
+		memcpy(remote, wrapper, sizeof(wrapper));
+		memcpy(remote + prefix, args, count * sizeof(*args));
+		remote[prefix + src] = name;
+		remote[prefix + dst] = "result.o";
+		status = run_remote(host, remote, input, output);
+		free(remote);
+	} else {
+		perror("calloc");
+	}
+	if (!status && (fstat(output, &out) < 0 || !out.st_size)) {
+		fprintf(stderr, "No object received from %s\n", host);
+		status = 1;
+	}
+	if (close(output) < 0) {
+		perror(temp);
+		status = 1;
+	}
+	if (!status && rename(temp, target) < 0) {
+		perror(target);
+		status = 1;
+	}
+	if (status)
+		unlink(temp);
+done:
+	close(input);
 	return status;
 }
 
@@ -72,8 +162,31 @@ static int run_on_host(char *host, char *args[], bool verbose) {
 	if (verbose)
 		fprintf(stderr, "[distx] Executing on %s\n", host);
 	if (strcmp(host, "localhost") == 0)
-		return run_command(args);
-	return run_remote(host, args);
+		return run_command(args, STDIN_FILENO, STDOUT_FILENO);
+
+	/* Only intercept single-source C compilations with explicit object paths. */
+	const char *compiler = strrchr(args[0], '/');
+	compiler = compiler ? compiler + 1 : args[0];
+	if (!strcmp(compiler, "cc") || !strcmp(compiler, "gcc") || !strcmp(compiler, "clang")) {
+		bool compile = false;
+		int src = 0, dst = 0, i;
+		for (i = 1; args[i]; i++) {
+			if (!strcmp(args[i], "-c")) {
+				compile = true;
+			} else if (!strcmp(args[i], "-o") && args[i + 1] && !dst) {
+				dst = ++i;
+			} else if (args[i][0] != '-') {
+				const char *ext = strrchr(args[i], '.');
+				if (src || !ext || strcmp(ext, ".c"))
+					break;
+				src = i;
+			}
+		}
+		if (!args[i] && compile && src && dst && strcmp(args[dst], "-") &&
+			strcmp(args[dst], "/dev/null"))
+			return compile_remote(host, args, i, src, dst);
+	}
+	return run_remote(host, args, STDIN_FILENO, STDOUT_FILENO);
 }
 
 /* Share the next slot across invocations, locking only while picking a host. */
@@ -226,6 +339,8 @@ int main(int argc, char *argv[]) {
 			"  --verbose      Print the selected host to stderr\n"
 			"  --help         Show help\n"
 			"  --version      Show version\n"
+			"\nRemote C compilation:\n"
+			"  cc -c file.c -o file.o  Send one source and save the object locally\n"
 			"\nEnvironment:\n"
 			"  DISTX_HOST     Default host unless --host is given\n"
 			"  DISTX_HOSTS    Rotate through host[/weight] entries (default weight 1)\n"
