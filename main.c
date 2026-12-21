@@ -4,13 +4,16 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -579,10 +582,17 @@ cleanup:
 }
 
 /* Keep command stdin separate from the worker's control channel. */
-static int worker_exec(char **args, bool framed) {
+static int worker_exec(char **args, bool framed, bool separate_errors) {
 	int output[2];
 	if (pipe(output) < 0) {
 		perror("pipe");
+		return 1;
+	}
+	int errors[2] = {-1, -1};
+	if (separate_errors && pipe(errors) < 0) {
+		perror("pipe");
+		close(output[0]);
+		close(output[1]);
 		return 1;
 	}
 	pid_t pid = fork();
@@ -595,28 +605,55 @@ static int worker_exec(char **args, bool framed) {
 		}
 		close(input);
 		close(output[1]);
+		if (separate_errors) {
+			close(errors[0]);
+			if (dup2(errors[1], STDERR_FILENO) < 0)
+				_exit(1);
+			close(errors[1]);
+		}
 		execvp(args[0], args);
 		perror(args[0]);
 		_exit(127);
 	}
 	close(output[1]);
+	if (separate_errors)
+		close(errors[1]);
 	if (pid < 0) {
 		perror("fork");
 		close(output[0]);
+		if (separate_errors)
+			close(errors[0]);
 		return 1;
 	}
 
-	char buffer[8192];
-	ssize_t n;
-	while ((n = read(output[0], buffer, sizeof(buffer))) > 0) {
-		if (framed)
-			printf("DATA %zd\n", n);
-		if (fwrite(buffer, 1, n, stdout) != (size_t)n || fflush(stdout) == EOF)
-			break;
+	/* The original SSH client's stderr is no longer attached in a session. */
+	struct pollfd streams[] = {{output[0], POLLIN, 0}, {errors[0], POLLIN, 0}};
+	int active = separate_errors ? 2 : 1;
+	while (active) {
+		if (poll(streams, 2, -1) < 0) {
+			if (errno == EINTR)
+				continue;
+			return 1;
+		}
+		for (int i = 0; i < 2; i++) {
+			if (!streams[i].revents)
+				continue;
+			char buffer[8192];
+			ssize_t n = read(streams[i].fd, buffer, sizeof(buffer));
+			if (n <= 0) {
+				close(streams[i].fd);
+				streams[i].fd = -1;
+				active--;
+				continue;
+			}
+			if (framed)
+				printf("%s %zd\n", i ? "DIAG" : "DATA", n);
+			if (fwrite(buffer, 1, n, stdout) != (size_t)n || fflush(stdout) == EOF)
+				return 1;
+		}
 	}
-	close(output[0]);
 	int status;
-	if (waitpid(pid, &status, 0) < 0 || n != 0)
+	if (waitpid(pid, &status, 0) < 0)
 		return 1;
 	return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
 }
@@ -624,7 +661,7 @@ static int worker_exec(char **args, bool framed) {
 #define MAX_REQUEST (1024 * 1024)
 
 /* EXECV carries NUL-terminated arguments. No shell expansion or quoting. */
-static bool worker_execv(const char *size) {
+static bool worker_execv(const char *size, bool session) {
 	char *end;
 	unsigned long length = strtoul(size, &end, 10);
 	if (*end || !length || length > MAX_REQUEST)
@@ -648,7 +685,7 @@ static bool worker_execv(const char *size) {
 		args[i] = next;
 		next += strlen(next) + 1;
 	}
-	printf("EXIT %d\n", worker_exec(args, true));
+	printf("EXIT %d\n", worker_exec(args, true, session));
 	free(args);
 	ok = true;
 done:
@@ -657,6 +694,7 @@ done:
 }
 
 static int run_worker(void) {
+	bool session = false;
 	char line[4096];
 	while (fgets(line, sizeof(line), stdin)) {
 		char *newline = strchr(line, '\n');
@@ -674,10 +712,13 @@ static int run_worker(void) {
 		if (!strcmp(line, "QUIT")) {
 			puts("BYE");
 			return fflush(stdout) == EOF;
+		} else if (!strcmp(line, "SESSION")) {
+			session = true;
+			puts("READY");
 		} else if (!strcmp(line, "PING")) {
 			puts("PONG");
 		} else if (!strncmp(line, "EXECV ", 6)) {
-			if (!worker_execv(line + 6))
+			if (!worker_execv(line + 6, session))
 				return 1;
 		} else if (!strncmp(line, "EXEC ", 5)) {
 			char *args[2049];
@@ -686,7 +727,7 @@ static int run_worker(void) {
 				args[count++] = word;
 			args[count] = NULL;
 			if (count)
-				printf("EXIT %d\n", worker_exec(args, false));
+				printf("EXIT %d\n", worker_exec(args, false, false));
 			else
 				puts("ERR missing command");
 		} else {
@@ -745,7 +786,9 @@ static bool execute_request(int request, int response, char **args, int *result)
 				return false;
 		} while (header[i++] != '\n');
 		header[i - 1] = '\0';
-		if (strncmp(header, "DATA ", 5) && strncmp(header, "EXIT ", 5))
+		bool diagnostic = !strncmp(header, "DIAG ", 5);
+		FILE *stream = diagnostic ? stderr : stdout;
+		if (!diagnostic && strncmp(header, "DATA ", 5) && strncmp(header, "EXIT ", 5))
 			return false;
 		char *end;
 		unsigned long value = strtoul(header + 5, &end, 10);
@@ -762,37 +805,32 @@ static bool execute_request(int request, int response, char **args, int *result)
 			return false;
 		while (value) {
 			ssize_t n = read(response, buffer, value);
-			if (n <= 0 || fwrite(buffer, 1, n, stdout) != (size_t)n)
+			if (n <= 0 || fwrite(buffer, 1, n, stream) != (size_t)n)
 				return false;
 			value -= n;
 		}
-		if (fflush(stdout) == EOF)
+		if (fflush(stream) == EOF)
 			return false;
 	}
 }
 
-static int worker_session(char *host, int count, char **args) {
-	int request[2], response[2];
-	if (pipe(request) < 0 || pipe(response) < 0) {
-		perror("pipe");
-		return 1;
+static pid_t start_worker(char *host, int *channel, int listener, int ready) {
+	int pair[2];
+	if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair) < 0) {
+		perror("socketpair");
+		return -1;
 	}
-
 	pid_t pid = fork();
-	if (pid < 0) {
-		perror("fork");
-		return 1;
-	}
 	if (pid == 0) {
-		close(request[1]);
-		close(response[0]);
-		if (dup2(request[0], STDIN_FILENO) < 0 || dup2(response[1], STDOUT_FILENO) < 0) {
-			perror("dup2");
-			_exit(1);
+		close(pair[0]);
+		if (listener >= 0) {
+			close(listener);
+			close(ready);
 		}
-		close(request[0]);
-		close(response[1]);
-		if (strcmp(host, "localhost") == 0)
+		if (dup2(pair[1], STDIN_FILENO) < 0 || dup2(pair[1], STDOUT_FILENO) < 0)
+			_exit(1);
+		close(pair[1]);
+		if (!strcmp(host, "localhost"))
 			_exit(run_worker());
 		execlp("ssh", "ssh", "-T", "--", host,
 			"if command -v distx >/dev/null; then exec distx worker; "
@@ -800,32 +838,244 @@ static int worker_session(char *host, int count, char **args) {
 		perror("ssh");
 		_exit(1);
 	}
+	close(pair[1]);
+	if (pid < 0) {
+		perror("fork");
+		close(pair[0]);
+		return -1;
+	}
+	*channel = pair[0];
+	return pid;
+}
 
-	close(request[0]);
-	close(response[1]);
+static bool session_address(char *host, struct sockaddr_un *addr, bool create) {
+	const char *home = getenv("HOME");
+	if (!home || !*home || strchr(host, '/')) {
+		errno = EINVAL;
+		return false;
+	}
+	char dir[PATH_MAX];
+	if (snprintf(dir, sizeof(dir), "%s/.distx-sessions", home) >= PATH_MAX) {
+		errno = ENAMETOOLONG;
+		return false;
+	}
+	if (create && mkdir(dir, 0700) < 0 && errno != EEXIST)
+		return false;
+	struct stat st;
+	if (lstat(dir, &st) < 0)
+		return false;
+	if (!S_ISDIR(st.st_mode) || st.st_uid != geteuid() || (st.st_mode & 077)) {
+		errno = EACCES;
+		return false;
+	}
+	addr->sun_family = AF_UNIX;
+	int n = snprintf(addr->sun_path, sizeof(addr->sun_path), "%s/%s.sock", dir, host);
+	if (n < 0 || (size_t)n >= sizeof(addr->sun_path)) {
+		errno = ENAMETOOLONG;
+		return false;
+	}
+	return true;
+}
+
+static int open_session(const struct sockaddr_un *addr) {
+	int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+	if (fd < 0)
+		return -1;
+	if (connect(fd, (const struct sockaddr *)addr, sizeof(*addr)) < 0) {
+		int error = errno;
+		close(fd);
+		errno = error;
+		return -1;
+	}
+	return fd;
+}
+
+/* Lend the worker socket to exactly one client until it acknowledges completion. */
+static int pass_channel(int client, int channel) {
+	char tag = 'W';
+	struct iovec data = {&tag, 1};
+	union {
+		struct cmsghdr align;
+		char bytes[CMSG_SPACE(sizeof(int))];
+	} control = {0};
+	struct msghdr msg = {0};
+	msg.msg_iov = &data;
+	msg.msg_iovlen = 1;
+	msg.msg_control = control.bytes;
+	msg.msg_controllen = sizeof(control.bytes);
+	struct cmsghdr *header = CMSG_FIRSTHDR(&msg);
+	if (channel >= 0) {
+		header->cmsg_level = SOL_SOCKET;
+		header->cmsg_type = SCM_RIGHTS;
+		header->cmsg_len = CMSG_LEN(sizeof(int));
+		memcpy(CMSG_DATA(header), &channel, sizeof(channel));
+		return sendmsg(client, &msg, 0) == 1 ? channel : -1;
+	}
+	if (recvmsg(client, &msg, 0) != 1 || tag != 'W')
+		return -1;
+	header = CMSG_FIRSTHDR(&msg);
+	if (!header || header->cmsg_level != SOL_SOCKET || header->cmsg_type != SCM_RIGHTS ||
+		header->cmsg_len != CMSG_LEN(sizeof(int)))
+		return -1;
+	memcpy(&channel, CMSG_DATA(header), sizeof(channel));
+	return channel;
+}
+
+static void serve_session(char *host, int listener, const char *path, int ready) {
+	int channel;
+	pid_t worker = start_worker(host, &channel, listener, ready);
+	if (worker < 0)
+		_exit(1);
 	signal(SIGPIPE, SIG_IGN);
+	bool running = exchange(channel, channel, "SESSION\n", "READY\n");
+	if (running)
+		running = write(ready, "Y", 1) == 1;
+	close(ready);
+
+	int disconnect = -1;
+	while (running) {
+		struct pollfd fds[] = {{listener, POLLIN, 0}, {channel, POLLIN, 0}};
+		if (poll(fds, 2, -1) < 0 || fds[1].revents)
+			break;
+		int client = accept(listener, NULL, NULL);
+		if (client < 0)
+			break;
+		char op;
+		if (read(client, &op, 1) == 1) {
+			if (op == 'D') {
+				disconnect = client;
+				break;
+			}
+			if (op == 'B' && pass_channel(client, channel) >= 0) {
+				/* An interrupted client may leave a partial reply. Retire that session. */
+				running = read(client, &op, 1) == 1 && op == 'K';
+			}
+		}
+		close(client);
+	}
+
+	unlink(path);
+	close(listener);
+	bool clean = disconnect >= 0 && exchange(channel, channel, "QUIT\n", "BYE\n");
+	close(channel);
+	waitpid(worker, NULL, 0);
+	if (clean)
+		write(disconnect, "Y", 1);
+	_exit(clean ? 0 : 1);
+}
+
+static int manage_session(char *host, bool start) {
+	struct sockaddr_un addr = {0};
+	if (!session_address(host, &addr, start)) {
+		perror("session path");
+		return 1;
+	}
+	int fd = open_session(&addr);
+	if (fd >= 0) {
+		if (start) {
+			close(fd);
+			printf("[distx] Already connected to %s\n", host);
+			return 0;
+		}
+		signal(SIGPIPE, SIG_IGN);
+		bool ok = exchange(fd, fd, "D", "Y");
+		close(fd);
+		if (ok)
+			printf("[distx] Disconnected from %s\n", host);
+		return ok ? 0 : 1;
+	}
+	if (!start) {
+		fprintf(stderr, "[distx] No session for %s\n", host);
+		return 1;
+	}
+	if (errno == ECONNREFUSED) {
+		struct stat st;
+		if (lstat(addr.sun_path, &st) == 0 && S_ISSOCK(st.st_mode))
+			unlink(addr.sun_path);
+	}
+	int listener = socket(AF_UNIX, SOCK_STREAM, 0);
+	if (listener < 0 || bind(listener, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+		perror("session socket");
+		return 1;
+	}
+	int ready[2];
+	if (listen(listener, 32) < 0 || pipe(ready) < 0) {
+		perror("session setup");
+		unlink(addr.sun_path);
+		return 1;
+	}
+	pid_t pid = fork();
+	if (pid == 0) {
+		close(ready[0]);
+		if (setsid() < 0)
+			_exit(1);
+		int nullfd = open("/dev/null", O_RDWR);
+		for (int i = 0; i <= 2; i++) {
+			if (dup2(nullfd, i) < 0)
+				_exit(1);
+		}
+		close(nullfd);
+		serve_session(host, listener, addr.sun_path, ready[1]);
+	}
+	close(listener);
+	close(ready[1]);
+	char reply;
+	if (pid < 0 || read(ready[0], &reply, 1) != 1) {
+		unlink(addr.sun_path);
+		fprintf(stderr, "[distx] Could not start session. Check SSH and update the worker on %s.\n", host);
+		return 1;
+	}
+	close(ready[0]);
+	printf("[distx] Connected to %s\n", host);
+	return 0;
+}
+
+static int worker_session(char *host, int count, char **args) {
+	struct sockaddr_un addr = {0};
+	int client = session_address(host, &addr, false) ? open_session(&addr) : -1;
+	int channel;
+	pid_t pid = -1;
+	if (client >= 0) {
+		signal(SIGPIPE, SIG_IGN);
+		if (write(client, "B", 1) != 1 || (channel = pass_channel(client, -1)) < 0) {
+			fprintf(stderr, "[distx] Session unavailable for %s\n", host);
+			return 1;
+		}
+	} else {
+		pid = start_worker(host, &channel, -1, -1);
+		if (pid < 0)
+			return 1;
+		signal(SIGPIPE, SIG_IGN);
+	}
+
 	int result = 0;
 	bool ok = true;
 	if (args) {
-		ok = execute_request(request[1], response[0], args, &result);
+		ok = execute_request(channel, channel, args, &result);
 		if (!ok)
 			fprintf(stderr, "[distx] Worker execution failed. Check the worker version.\n");
 	}
 	for (int i = 0; i < count; i++) {
 		double start = now_ms();
-		ok = exchange(request[1], response[0], "PING\n", "PONG\n");
+		ok = exchange(channel, channel, "PING\n", "PONG\n");
 		if (!ok)
 			break;
 		double elapsed = now_ms() - start;
 		if (!i)
 			printf("[distx] Connected to %s\n", host);
-		printf("[distx] PONG %.2f ms%s\n", elapsed, i ? "" : " (includes startup)");
+		printf("[distx] PONG %.2f ms%s\n", elapsed, !i && client < 0 ? " (includes startup)" : "");
 		fflush(stdout);
 	}
+	if (client >= 0) {
+		close(channel);
+		if (ok)
+			write(client, "K", 1);
+		close(client);
+		return ok ? result : 1;
+	}
 	if (ok)
-		ok = exchange(request[1], response[0], "QUIT\n", "BYE\n");
-	close(request[1]);
-	close(response[0]);
+		ok = exchange(channel, channel, "QUIT\n", "BYE\n");
+	close(channel);
 	int status;
 	if (waitpid(pid, &status, 0) < 0) {
 		perror("waitpid");
@@ -838,6 +1088,7 @@ static int worker_session(char *host, int count, char **args) {
 
 static int usage(const char *program) {
 	fprintf(stderr, "Usage: %s run [--verbose] [--profile] [--host <host>] <command> [args...]\n", program);
+	fprintf(stderr, "       %s connect|disconnect <host>\n", program);
 	fprintf(stderr, "       %s exec <host> <command> [args...]\n", program);
 	fprintf(stderr, "       %s ping <host> [-c count]\n", program);
 	fprintf(stderr, "       %s worker\n", program);
@@ -847,11 +1098,14 @@ static int usage(const char *program) {
 int main(int argc, char *argv[]) {
 	if (argc == 2 && strcmp(argv[1], "--help") == 0) {
 		puts("Usage: distx run [--verbose] [--profile] [--host <host>] <command> [args...]\n"
+			"       distx connect|disconnect <host>\n"
 			"       distx exec <host> <command> [args...]\n"
 			"       distx ping <host> [-c count]\n"
 			"       distx worker\n"
 			"\nCommands:\n"
 			"  run        Execute a command\n"
+			"  connect    Keep a worker session open for exec and ping\n"
+			"  disconnect Close the session after the current command\n"
 			"  exec       Execute a command through a worker (no stdin)\n"
 			"  ping       Measure worker round trips in one session (default 1)\n"
 			"  worker     Serve PING, EXEC, EXECV and QUIT on stdin\n"
@@ -880,6 +1134,12 @@ int main(int argc, char *argv[]) {
 
 	if (argc == 2 && strcmp(argv[1], "worker") == 0)
 		return run_worker();
+
+	if (argc == 3 && (!strcmp(argv[1], "connect") || !strcmp(argv[1], "disconnect"))) {
+		if (!*argv[2] || argv[2][0] == '-')
+			return usage(argv[0]);
+		return manage_session(argv[2], !strcmp(argv[1], "connect"));
+	}
 
 	if (argc >= 4 && !strcmp(argv[1], "exec")) {
 		if (!*argv[2] || argv[2][0] == '-')
