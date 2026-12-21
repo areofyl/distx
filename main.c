@@ -62,6 +62,22 @@ static int run_stage(const char *stage, char *args[], int input, int output) {
 	return status;
 }
 
+/* The worker appends a fixed-size elapsed time after the object in profile mode.
+ * Strip it before decompression or installing the object. */
+static int finish_profile(int fd, double elapsed) {
+	char trailer[25] = {0};
+	off_t end = lseek(fd, 0, SEEK_END);
+	if (end < 24 || pread(fd, trailer, 24, end - 24) != 24 ||
+		strncmp(trailer, "DXT:", 4) || ftruncate(fd, end - 24) < 0) {
+		fprintf(stderr, "[distx] Missing remote timing data\n");
+		return 1;
+	}
+	double worker = strtod(trailer + 4, NULL) / 1000.0;
+	if (worker > 0)
+		fprintf(stderr, "[distx] SSH and profiler overhead (estimated): %.2f ms\n", elapsed - worker);
+	return 0;
+}
+
 static int run_remote(char *host, char *args[], int input, int output) {
 	/* SSH sends one command string to the remote shell. Quote each argument. */
 	size_t size = 0;
@@ -94,8 +110,14 @@ static int run_remote(char *host, char *args[], int input, int output) {
 
 	char *ssh_args[] = {"ssh", "--", host, command, NULL};
 	char *binary_args[] = {"ssh", "-T", "--", host, command, NULL};
-	int status = run_stage("Remote execution (SSH + transfers + command)",
-		output == STDOUT_FILENO ? ssh_args : binary_args, input, output);
+	double start = profile ? now_ms() : 0;
+	int status = run_command(output == STDOUT_FILENO ? ssh_args : binary_args, input, output);
+	if (profile) {
+		double elapsed = now_ms() - start;
+		if (!status && output != STDOUT_FILENO)
+			status = finish_profile(output, elapsed);
+		fprintf(stderr, "[distx] Remote execution total: %.2f ms\n", elapsed);
+	}
 	free(command);
 	return status;
 }
@@ -151,6 +173,40 @@ done:
 		fclose(object);
 	return status;
 }
+
+/* Use one worker-side monotonic clock. Diagnostics stay on stderr. */
+static char worker_profile[] =
+	"use Time::HiRes qw(clock_gettime CLOCK_MONOTONIC);\n"
+	"sub now { clock_gettime(CLOCK_MONOTONIC) }\n"
+	"my $start = my $last = now();\n"
+	"sub stage {\n"
+	"\tmy $end = now();\n"
+	"\tprintf STDERR \"[distx] %s: %.2f ms\\n\", $_[0], 1000 * ($end - $last);\n"
+	"\t$last = $end;\n"
+	"}\n"
+	"my ($name, $zip) = splice @ARGV, 0, 2;\n"
+	"my $dir = qx(mktemp -d /tmp/distx.XXXXXXXXXX);\n"
+	"chomp $dir;\n"
+	"die \"mktemp failed\" unless $dir && !$?;\n"
+	"sub cleanup {\n"
+	"\tchdir '/' or die $!;\n"
+	"\tsystem('rm', '-rf', $dir) == 0 or die \"cleanup failed\";\n"
+	"\t$dir = undef;\n"
+	"\tstage('Worker cleanup');\n"
+	"}\n"
+	"END { my $status = $?; cleanup() if $dir; $? = $status }\n"
+	"chdir $dir or die $!;\n"
+	"stage('Worker setup');\n"
+	"system('sh', '-c', $zip ? 'zstd -qdc > \"$1\"' : 'cat > \"$1\"', 'distx', $name) == 0 or die \"source transfer failed\";\n"
+	"stage('Source receive and unpack');\n"
+	"my $rc = system('sh', '-c', 'exec \"$@\" >&2', 'distx', @ARGV);\n"
+	"stage('Remote compilation');\n"
+	"exit 1 if $rc == -1 || ($rc & 127);\n"
+	"exit($rc >> 8) if $rc;\n"
+	"system($zip ? ('zstd', '-q', '-1', '-c', 'result.o') : ('cat', 'result.o')) == 0 or die \"object transfer failed\";\n"
+	"stage('Object pack and send');\n"
+	"cleanup();\n"
+	"printf 'DXT:%020d', (now() - $start) * 1000000;\n";
 
 static int compile_remote(char *host, char *args[], int count, int src, int dst) {
 	const char *source = args[src];
@@ -218,13 +274,18 @@ static int compile_remote(char *host, char *args[], int count, int src, int dst)
 	bool compress = setting && !strcmp(setting, "1");
 	char *wrapper[] = {
 		"sh", "-c",
-		"set -e; dir=$(mktemp -d /tmp/distx.XXXXXXXXXX); "
+		"set -e; timing=$1; shift; "
+		"if [ -n \"$timing\" ]; then "
+		"if command -v perl >/dev/null; then exec perl -e \"$timing\" -- \"$@\"; fi; "
+		"echo '[distx] Perl unavailable, reporting only remote total' >&2; fi; "
+		"dir=$(mktemp -d /tmp/distx.XXXXXXXXXX); "
 		"trap 'rm -rf \"$dir\"' EXIT; cd \"$dir\"; "
 		"compressed=$2; "
 		"if [ \"$compressed\" = 1 ]; then zstd -qdc; else cat; fi > \"./$1\"; "
 		"shift 2; \"$@\" >&2; "
-		"if [ \"$compressed\" = 1 ]; then zstd -q -1 -c result.o; else cat result.o; fi",
-		"distx", name, compress ? "1" : "0"
+		"if [ \"$compressed\" = 1 ]; then zstd -q -1 -c result.o; else cat result.o; fi; "
+		"if [ -n \"$timing\" ]; then printf 'DXT:%020d' 0; fi",
+		"distx", profile ? worker_profile : "", name, compress ? "1" : "0"
 	};
 	size_t prefix = sizeof(wrapper) / sizeof(wrapper[0]);
 	char **remote = calloc(prefix + count + 1, sizeof(*remote));
@@ -527,7 +588,7 @@ int main(int argc, char *argv[]) {
 			"\nOptions:\n"
 			"  --host <host>  Run via SSH or use localhost to run locally\n"
 			"  --verbose      Print the selected host to stderr\n"
-			"  --profile      Print stage timings to stderr\n"
+			"  --profile      Print timings to stderr (worker detail uses Perl Time::HiRes)\n"
 			"  --help         Show help\n"
 			"  --version      Show version\n"
 			"\nRemote C compilation:\n"
