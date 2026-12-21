@@ -70,7 +70,9 @@ int main(int argc, char *argv[]) {
 			"\nOptions:\n"
 			"  --host <host>  Run the command over SSH\n"
 			"  --help         Show help\n"
-			"  --version      Show version");
+			"  --version      Show version\n"
+			"\nEnvironment:\n"
+			"  DISTX_HOST     Default SSH host unless --host is given");
 		return 0;
 	}
 
@@ -90,6 +92,15 @@ int main(int argc, char *argv[]) {
 			return 1;
 		}
 		return run_remote(argv[3], &argv[4]);
+	}
+
+	char *host = getenv("DISTX_HOST");
+	if (host && *host) {
+		if (*host == '-') {
+			fprintf(stderr, "Invalid DISTX_HOST: host cannot start with '-'\n");
+			return 1;
+		}
+		return run_remote(host, &argv[2]);
 	}
 
 	return run_command(&argv[2]);
