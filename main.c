@@ -578,27 +578,122 @@ cleanup:
 	return status;
 }
 
-/* One request and reply per line, over an existing pipe or SSH session. */
-static int run_worker(void) {
-	char line[64];
-	size_t length = 0;
-	int c;
-	while ((c = getchar()) != EOF) {
-		if (c != '\n') {
-			if (length < sizeof(line))
-				line[length++] = c;
-			continue;
+/* Keep command stdin separate from the worker's control channel. */
+static int worker_exec(char **args, bool framed) {
+	int output[2];
+	if (pipe(output) < 0) {
+		perror("pipe");
+		return 1;
+	}
+	pid_t pid = fork();
+	if (pid == 0) {
+		close(output[0]);
+		int input = open("/dev/null", O_RDONLY);
+		if (input < 0 || dup2(input, STDIN_FILENO) < 0 || dup2(output[1], STDOUT_FILENO) < 0) {
+			perror("worker redirection");
+			_exit(1);
 		}
-		if (length && line[length - 1] == '\r')
-			length--;
-		bool quit = length == 4 && !memcmp(line, "QUIT", 4);
-		bool ping = length == 4 && !memcmp(line, "PING", 4);
-		const char *reply = quit ? "BYE" : ping ? "PONG" : "ERR unknown request";
-		if (puts(reply) == EOF || fflush(stdout) == EOF)
+		close(input);
+		close(output[1]);
+		execvp(args[0], args);
+		perror(args[0]);
+		_exit(127);
+	}
+	close(output[1]);
+	if (pid < 0) {
+		perror("fork");
+		close(output[0]);
+		return 1;
+	}
+
+	char buffer[8192];
+	ssize_t n;
+	while ((n = read(output[0], buffer, sizeof(buffer))) > 0) {
+		if (framed)
+			printf("DATA %zd\n", n);
+		if (fwrite(buffer, 1, n, stdout) != (size_t)n || fflush(stdout) == EOF)
+			break;
+	}
+	close(output[0]);
+	int status;
+	if (waitpid(pid, &status, 0) < 0 || n != 0)
+		return 1;
+	return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+}
+
+#define MAX_REQUEST (1024 * 1024)
+
+/* EXECV carries NUL-terminated arguments. No shell expansion or quoting. */
+static bool worker_execv(const char *size) {
+	char *end;
+	unsigned long length = strtoul(size, &end, 10);
+	if (*end || !length || length > MAX_REQUEST)
+		return false;
+	char *data = malloc(length);
+	if (!data)
+		return false;
+	bool ok = false;
+	if (puts("READY") == EOF || fflush(stdout) == EOF ||
+		fread(data, 1, length, stdin) != length || data[length - 1] != '\0')
+		goto done;
+
+	size_t count = 0;
+	for (size_t i = 0; i < length; i++)
+		count += data[i] == '\0';
+	char **args = calloc(count + 1, sizeof(*args));
+	if (!args)
+		goto done;
+	char *next = data;
+	for (size_t i = 0; i < count; i++) {
+		args[i] = next;
+		next += strlen(next) + 1;
+	}
+	printf("EXIT %d\n", worker_exec(args, true));
+	free(args);
+	ok = true;
+done:
+	free(data);
+	return ok;
+}
+
+static int run_worker(void) {
+	char line[4096];
+	while (fgets(line, sizeof(line), stdin)) {
+		char *newline = strchr(line, '\n');
+		if (!newline) {
+			int c;
+			while ((c = getchar()) != EOF && c != '\n')
+				;
+			line[0] = '\0';
+		} else {
+			if (newline > line && newline[-1] == '\r')
+				newline--;
+			*newline = '\0';
+		}
+
+		if (!strcmp(line, "QUIT")) {
+			puts("BYE");
+			return fflush(stdout) == EOF;
+		} else if (!strcmp(line, "PING")) {
+			puts("PONG");
+		} else if (!strncmp(line, "EXECV ", 6)) {
+			if (!worker_execv(line + 6))
+				return 1;
+		} else if (!strncmp(line, "EXEC ", 5)) {
+			char *args[2049];
+			size_t count = 0;
+			for (char *word = strtok(line + 5, " \t"); word; word = strtok(NULL, " \t"))
+				args[count++] = word;
+			args[count] = NULL;
+			if (count)
+				printf("EXIT %d\n", worker_exec(args, false));
+			else
+				puts("ERR missing command");
+		} else {
+			puts("ERR unknown request");
+		}
+		if (fflush(stdout) == EOF)
 			return 1;
-		if (quit)
-			return 0;
-		length = 0;
 	}
 	return ferror(stdin) ? 1 : 0;
 }
@@ -619,7 +714,64 @@ static bool exchange(int request, int response, const char *command, const char 
 	return true;
 }
 
-static int ping_worker(char *host, int count) {
+static bool execute_request(int request, int response, char **args, int *result) {
+	size_t length = 0;
+	for (int i = 0; args[i]; i++)
+		length += strlen(args[i]) + 1;
+	if (length > MAX_REQUEST) {
+		fprintf(stderr, "Command arguments too large\n");
+		return false;
+	}
+	char header[64];
+	snprintf(header, sizeof(header), "EXECV %zu\n", length);
+	if (!exchange(request, response, header, "READY\n"))
+		return false;
+	for (int i = 0; args[i]; i++) {
+		const char *p = args[i];
+		size_t left = strlen(p) + 1;
+		while (left) {
+			ssize_t n = write(request, p, left);
+			if (n <= 0)
+				return false;
+			left -= n;
+			p += n;
+		}
+	}
+
+	for (;;) {
+		size_t i = 0;
+		do {
+			if (i == sizeof(header) - 1 || read(response, &header[i], 1) != 1)
+				return false;
+		} while (header[i++] != '\n');
+		header[i - 1] = '\0';
+		if (strncmp(header, "DATA ", 5) && strncmp(header, "EXIT ", 5))
+			return false;
+		char *end;
+		unsigned long value = strtoul(header + 5, &end, 10);
+		if (*end || end == header + 5)
+			return false;
+		if (header[0] == 'E') {
+			if (value > 255)
+				return false;
+			*result = value;
+			return true;
+		}
+		char buffer[8192];
+		if (!value || value > sizeof(buffer))
+			return false;
+		while (value) {
+			ssize_t n = read(response, buffer, value);
+			if (n <= 0 || fwrite(buffer, 1, n, stdout) != (size_t)n)
+				return false;
+			value -= n;
+		}
+		if (fflush(stdout) == EOF)
+			return false;
+	}
+}
+
+static int worker_session(char *host, int count, char **args) {
 	int request[2], response[2];
 	if (pipe(request) < 0 || pipe(response) < 0) {
 		perror("pipe");
@@ -652,7 +804,13 @@ static int ping_worker(char *host, int count) {
 	close(request[0]);
 	close(response[1]);
 	signal(SIGPIPE, SIG_IGN);
+	int result = 0;
 	bool ok = true;
+	if (args) {
+		ok = execute_request(request[1], response[0], args, &result);
+		if (!ok)
+			fprintf(stderr, "[distx] Worker execution failed. Check the worker version.\n");
+	}
 	for (int i = 0; i < count; i++) {
 		double start = now_ms();
 		ok = exchange(request[1], response[0], "PING\n", "PONG\n");
@@ -675,11 +833,12 @@ static int ping_worker(char *host, int count) {
 	}
 	if (WIFEXITED(status) && WEXITSTATUS(status))
 		return WEXITSTATUS(status);
-	return ok && WIFEXITED(status) ? 0 : 1;
+	return ok && WIFEXITED(status) ? result : 1;
 }
 
 static int usage(const char *program) {
 	fprintf(stderr, "Usage: %s run [--verbose] [--profile] [--host <host>] <command> [args...]\n", program);
+	fprintf(stderr, "       %s exec <host> <command> [args...]\n", program);
 	fprintf(stderr, "       %s ping <host> [-c count]\n", program);
 	fprintf(stderr, "       %s worker\n", program);
 	return 1;
@@ -688,12 +847,14 @@ static int usage(const char *program) {
 int main(int argc, char *argv[]) {
 	if (argc == 2 && strcmp(argv[1], "--help") == 0) {
 		puts("Usage: distx run [--verbose] [--profile] [--host <host>] <command> [args...]\n"
+			"       distx exec <host> <command> [args...]\n"
 			"       distx ping <host> [-c count]\n"
 			"       distx worker\n"
 			"\nCommands:\n"
 			"  run        Execute a command\n"
+			"  exec       Execute a command through a worker (no stdin)\n"
 			"  ping       Measure worker round trips in one session (default 1)\n"
-			"  worker     Read PING or QUIT lines from stdin and reply on stdout\n"
+			"  worker     Serve PING, EXEC, EXECV and QUIT on stdin\n"
 			"\nOptions:\n"
 			"  --host <host>  Run via SSH or use localhost to run locally\n"
 			"  --verbose      Print the selected host to stderr\n"
@@ -720,11 +881,17 @@ int main(int argc, char *argv[]) {
 	if (argc == 2 && strcmp(argv[1], "worker") == 0)
 		return run_worker();
 
+	if (argc >= 4 && !strcmp(argv[1], "exec")) {
+		if (!*argv[2] || argv[2][0] == '-')
+			return usage(argv[0]);
+		return worker_session(argv[2], 0, &argv[3]);
+	}
+
 	if (argc >= 3 && !strcmp(argv[1], "ping")) {
 		if (!*argv[2] || argv[2][0] == '-')
 			return usage(argv[0]);
 		if (argc == 3)
-			return ping_worker(argv[2], 1);
+			return worker_session(argv[2], 1, NULL);
 		if (argc != 5 || strcmp(argv[3], "-c"))
 			return usage(argv[0]);
 		char *end;
@@ -732,7 +899,7 @@ int main(int argc, char *argv[]) {
 		long count = strtol(argv[4], &end, 10);
 		if (errno || *end || count < 1 || count > INT_MAX)
 			return usage(argv[0]);
-		return ping_worker(argv[2], count);
+		return worker_session(argv[2], count, NULL);
 	}
 
 	if (argc < 3 || strcmp(argv[1], "run") != 0)
