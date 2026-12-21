@@ -2,7 +2,12 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-int main(void) {
+int main(int argc, char *argv[]) {
+    if (argc < 2) {
+        fprintf(stderr, "Usage: %s <command> [args...]\n", argv[0]);
+        return 1;
+    }
+
     pid_t pid = fork();
 
     if (pid < 0) {
@@ -11,8 +16,8 @@ int main(void) {
     }
 
     if (pid == 0) {
-        execlp("echo", "echo", "Hello from the child!", (char *)NULL);
-        perror("execlp");
+        execvp(argv[1], &argv[1]);
+        perror("execvp");
         _exit(1);
     }
 
