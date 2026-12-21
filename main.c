@@ -94,6 +94,40 @@ static int preprocess(char *args[], int count, int dst, int output) {
 	return status;
 }
 
+static int run_compressed(char *host, char *remote[], int input, int output) {
+	FILE *source = tmpfile();
+	FILE *object = tmpfile();
+	int status = 1;
+	if (!source || !object) {
+		perror("tmpfile");
+		goto done;
+	}
+
+	char *encode[] = {"zstd", "-q", "-1", "-c", NULL};
+	char *decode[] = {"zstd", "-q", "-d", "-c", NULL};
+	if (run_command(encode, input, fileno(source)) != 0)
+		goto done;
+	if (fseek(source, 0, SEEK_SET) != 0) {
+		perror("rewind source");
+		goto done;
+	}
+	status = run_remote(host, remote, fileno(source), fileno(object));
+	if (status)
+		goto done;
+	if (fseek(object, 0, SEEK_SET) != 0) {
+		perror("rewind object");
+		status = 1;
+		goto done;
+	}
+	status = run_command(decode, fileno(object), output);
+done:
+	if (source)
+		fclose(source);
+	if (object)
+		fclose(object);
+	return status;
+}
+
 static int compile_remote(char *host, char *args[], int count, int src, int dst) {
 	const char *source = args[src];
 	const char *target = args[dst];
@@ -156,12 +190,17 @@ static int compile_remote(char *host, char *args[], int count, int src, int dst)
 	}
 
 	/* Send the source on stdin and reserve stdout for the binary object. */
+	char *setting = getenv("DISTX_COMPRESS");
+	bool compress = setting && !strcmp(setting, "1");
 	char *wrapper[] = {
 		"sh", "-c",
 		"set -e; dir=$(mktemp -d /tmp/distx.XXXXXXXXXX); "
 		"trap 'rm -rf \"$dir\"' EXIT; cd \"$dir\"; "
-		"cat > \"./$1\"; shift; \"$@\" >&2; cat result.o",
-		"distx", name
+		"compressed=$2; "
+		"if [ \"$compressed\" = 1 ]; then zstd -qdc; else cat; fi > \"./$1\"; "
+		"shift 2; \"$@\" >&2; "
+		"if [ \"$compressed\" = 1 ]; then zstd -q -1 -c result.o; else cat result.o; fi",
+		"distx", name, compress ? "1" : "0"
 	};
 	size_t prefix = sizeof(wrapper) / sizeof(wrapper[0]);
 	char **remote = calloc(prefix + count + 1, sizeof(*remote));
@@ -172,7 +211,11 @@ static int compile_remote(char *host, char *args[], int count, int src, int dst)
 			remote[prefix] = compiler;
 		remote[prefix + src] = name;
 		remote[prefix + dst] = "result.o";
-		status = run_remote(host, remote, preprocessed ? fileno(preprocessed) : input, output);
+		int source_fd = preprocessed ? fileno(preprocessed) : input;
+		if (compress)
+			status = run_compressed(host, remote, source_fd, output);
+		else
+			status = run_remote(host, remote, source_fd, output);
 		free(remote);
 	} else {
 		perror("calloc");
@@ -456,6 +499,7 @@ int main(int argc, char *argv[]) {
 			"  make -j12 CC=\"distx run cc\"  Distribute C compilations and link locally\n"
 			"\nEnvironment:\n"
 			"  DISTX_REMOTE_CC  Preprocess locally and use this remote C compiler\n"
+			"  DISTX_COMPRESS   Set to 1 to compress remote C transfers with zstd\n"
 			"  DISTX_HOST     Default host unless --host is given\n"
 			"  DISTX_HOSTS    Use available host[/slots] entries (default 1 per host)\n"
 			"                 Example: DISTX_HOSTS=\"localhost/4 foo/8\"");
