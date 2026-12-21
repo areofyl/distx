@@ -1,4 +1,5 @@
 #define _POSIX_C_SOURCE 200809L
+#include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <stdbool.h>
@@ -122,39 +123,90 @@ static int next_slot(const char *hosts, int count) {
 	return slot;
 }
 
+static int gcd(int a, int b) {
+	while (b) {
+		int remainder = a % b;
+		a = b;
+		b = remainder;
+	}
+	return a;
+}
+
 static int run_from_hosts(const char *hosts, char *args[], bool verbose) {
+	const char *whitespace = " \t\n\r\v\f";
 	if (!hosts)
 		return run_on_host("localhost", args, verbose);
 
-	const char *whitespace = " \t\n\r\v\f";
-	int count = 0;
+	struct worker {
+		char *host;
+		int weight;
+	};
+
+	size_t count = 0;
 	const char *p = hosts + strspn(hosts, whitespace);
 	while (*p) {
-		if (*p == '-') {
-			fprintf(stderr, "Invalid DISTX_HOSTS: host cannot start with '-'\n");
-			return 1;
-		}
 		count++;
 		p += strcspn(p, whitespace);
 		p += strspn(p, whitespace);
 	}
+
 	if (!count)
 		return run_on_host("localhost", args, verbose);
 
-	int slot = next_slot(hosts, count);
-	if (slot < 0)
-		return 1;
-
+	int status = 1;
 	char *list = strdup(hosts);
-	if (!list) {
-		perror("strdup");
-		return 1;
+	struct worker *workers = calloc(count, sizeof(*workers));
+	if (!list || !workers) {
+		perror("DISTX_HOSTS");
+		goto cleanup;
 	}
-	char *host = strtok(list, whitespace);
-	for (int i = 0; i < slot; i++)
-		host = strtok(NULL, whitespace);
 
-	int status = run_on_host(host, args, verbose);
+	int total = 0;
+	int divisor = 0;
+	char *host = strtok(list, whitespace);
+	for (size_t i = 0; i < count; i++) {
+		char *suffix = strchr(host, '/');
+		long weight = 1;
+		if (suffix) {
+			*suffix++ = '\0';
+			char *end;
+			errno = 0;
+			weight = strtol(suffix, &end, 10);
+			if (errno || *suffix == '+' || *end || weight < 1) {
+				fprintf(stderr, "Invalid DISTX_HOSTS weight: %s\n", suffix);
+				goto cleanup;
+			}
+		}
+		if (weight > INT_MAX - total) {
+			fprintf(stderr, "Total DISTX_HOSTS weight exceeds %d\n", INT_MAX);
+			goto cleanup;
+		}
+		if (!*host || *host == '-') {
+			fprintf(stderr, "Invalid host in DISTX_HOSTS\n");
+			goto cleanup;
+		}
+		workers[i] = (struct worker){host, weight};
+		total += weight;
+		divisor = gcd(divisor, weight);
+		host = strtok(NULL, whitespace);
+	}
+
+	/* Reduce 4:8 to 1:2 so smaller batches also share the work. */
+	int slot = next_slot(hosts, total / divisor);
+	if (slot < 0)
+		goto cleanup;
+
+	for (size_t i = 0; i < count; i++) {
+		int slots = workers[i].weight / divisor;
+		if (slot < slots) {
+			status = run_on_host(workers[i].host, args, verbose);
+			break;
+		}
+		slot -= slots;
+	}
+
+cleanup:
+	free(workers);
 	free(list);
 	return status;
 }
@@ -176,8 +228,8 @@ int main(int argc, char *argv[]) {
 			"  --version      Show version\n"
 			"\nEnvironment:\n"
 			"  DISTX_HOST     Default host unless --host is given\n"
-			"  DISTX_HOSTS    Rotate through hosts if DISTX_HOST is empty or unset\n"
-			"                 Example: DISTX_HOSTS=\"foo localhost\"");
+			"  DISTX_HOSTS    Rotate through host[/weight] entries (default weight 1)\n"
+			"                 Example: DISTX_HOSTS=\"localhost/4 foo/8\"");
 		return 0;
 	}
 
