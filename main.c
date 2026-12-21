@@ -62,17 +62,23 @@ static int run_remote(char *host, char *args[]) {
 	return status;
 }
 
+static int run_on_host(char *host, char *args[]) {
+	if (strcmp(host, "localhost") == 0)
+		return run_command(args);
+	return run_remote(host, args);
+}
+
 int main(int argc, char *argv[]) {
 	if (argc == 2 && strcmp(argv[1], "--help") == 0) {
 		puts("Usage: distx run [--host <host>] <command> [args...]\n"
 			"\nCommands:\n"
 			"  run        Execute a command\n"
 			"\nOptions:\n"
-			"  --host <host>  Run the command over SSH\n"
+			"  --host <host>  Run via SSH or use localhost to run locally\n"
 			"  --help         Show help\n"
 			"  --version      Show version\n"
 			"\nEnvironment:\n"
-			"  DISTX_HOST     Default SSH host unless --host is given\n"
+			"  DISTX_HOST     Default host unless --host is given\n"
 			"  DISTX_HOSTS    Use the first whitespace-separated host if DISTX_HOST is empty or unset");
 		return 0;
 	}
@@ -92,7 +98,7 @@ int main(int argc, char *argv[]) {
 			fprintf(stderr, "Usage: %s run --host <host> <command> [args...]\n", argv[0]);
 			return 1;
 		}
-		return run_remote(argv[3], &argv[4]);
+		return run_on_host(argv[3], &argv[4]);
 	}
 
 	char *host = getenv("DISTX_HOST");
@@ -101,7 +107,7 @@ int main(int argc, char *argv[]) {
 			fprintf(stderr, "Invalid DISTX_HOST: host cannot start with '-'\n");
 			return 1;
 		}
-		return run_remote(host, &argv[2]);
+		return run_on_host(host, &argv[2]);
 	}
 
 	const char *hosts = getenv("DISTX_HOSTS");
@@ -125,7 +131,7 @@ int main(int argc, char *argv[]) {
 	}
 	memcpy(host, hosts, length);
 	host[length] = '\0';
-	int status = run_remote(host, &argv[2]);
+	int status = run_on_host(host, &argv[2]);
 	free(host);
 	return status;
 }
