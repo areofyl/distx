@@ -72,7 +72,8 @@ int main(int argc, char *argv[]) {
 			"  --help         Show help\n"
 			"  --version      Show version\n"
 			"\nEnvironment:\n"
-			"  DISTX_HOST     Default SSH host unless --host is given");
+			"  DISTX_HOST     Default SSH host unless --host is given\n"
+			"  DISTX_HOSTS    Use the first whitespace-separated host if DISTX_HOST is empty or unset");
 		return 0;
 	}
 
@@ -103,5 +104,28 @@ int main(int argc, char *argv[]) {
 		return run_remote(host, &argv[2]);
 	}
 
-	return run_command(&argv[2]);
+	const char *hosts = getenv("DISTX_HOSTS");
+	if (!hosts)
+		return run_command(&argv[2]);
+
+	const char *whitespace = " \t\n\r\v\f";
+	hosts += strspn(hosts, whitespace);
+	if (!*hosts)
+		return run_command(&argv[2]);
+	if (*hosts == '-') {
+		fprintf(stderr, "Invalid DISTX_HOSTS: host cannot start with '-'\n");
+		return 1;
+	}
+
+	size_t length = strcspn(hosts, whitespace);
+	host = malloc(length + 1);
+	if (!host) {
+		perror("malloc");
+		return 1;
+	}
+	memcpy(host, hosts, length);
+	host[length] = '\0';
+	int status = run_remote(host, &argv[2]);
+	free(host);
+	return status;
 }
