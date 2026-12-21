@@ -81,11 +81,11 @@ static int finish_profile(int fd, double elapsed) {
 	}
 	double worker = strtod(trailer + 4, NULL) / 1000.0;
 	if (worker > 0)
-		fprintf(stderr, "[distx] SSH and profiler overhead (estimated): %.2f ms\n", elapsed - worker);
+		fprintf(stderr, "[distx] Transport and profiler overhead (estimated): %.2f ms\n", elapsed - worker);
 	return 0;
 }
 
-static int run_remote(char *host, char *args[], int input, int output) {
+static int run_ssh(char *host, char *args[], int input, int output) {
 	/* SSH sends one command string to the remote shell. Quote each argument. */
 	size_t size = 0;
 	for (int i = 0; args[i]; i++) {
@@ -117,15 +117,26 @@ static int run_remote(char *host, char *args[], int input, int output) {
 
 	char *ssh_args[] = {"ssh", "--", host, command, NULL};
 	char *binary_args[] = {"ssh", "-T", "--", host, command, NULL};
-	double start = profile ? now_ms() : 0;
 	int status = run_command(output == STDOUT_FILENO ? ssh_args : binary_args, input, output);
+	free(command);
+	return status;
+}
+
+static int worker_session(char *host, int count, char **args, int input, int output);
+
+static int run_remote(char *host, char *args[], int input, int output) {
+	double start = profile ? now_ms() : 0;
+	int status;
+	if (output == STDOUT_FILENO)
+		status = run_ssh(host, args, input, output);
+	else
+		status = worker_session(host, 0, args, input, output);
 	if (profile) {
 		double elapsed = now_ms() - start;
 		if (!status && output != STDOUT_FILENO)
 			status = finish_profile(output, elapsed);
 		fprintf(stderr, "[distx] Remote execution total: %.2f ms\n", elapsed);
 	}
-	free(command);
 	return status;
 }
 
@@ -799,10 +810,10 @@ static bool write_all(int fd, const void *data, size_t length) {
 	return true;
 }
 
-static bool send_input(int fd) {
+static bool send_input(int fd, int input) {
 	char buffer[INPUT_CHUNK];
 	for (;;) {
-		ssize_t n = read(STDIN_FILENO, buffer, sizeof(buffer));
+		ssize_t n = read(input, buffer, sizeof(buffer));
 		if (n < 0 && errno == EINTR)
 			continue;
 		if (n < 0) {
@@ -817,7 +828,7 @@ static bool send_input(int fd) {
 	}
 }
 
-static bool execute_request(int request, int response, char **args, int *result) {
+static bool execute_request(int channel, char **args, int input, int output, int *result) {
 	size_t length = 0;
 	for (int i = 0; args[i]; i++)
 		length += strlen(args[i]) + 1;
@@ -826,26 +837,26 @@ static bool execute_request(int request, int response, char **args, int *result)
 		return false;
 	}
 	char header[64];
-	bool with_input = !isatty(STDIN_FILENO);
+	bool with_input = !isatty(input);
 	snprintf(header, sizeof(header), "%s %zu\n", with_input ? "EXECI" : "EXECV", length);
-	if (!exchange(request, response, header, "READY\n"))
+	if (!exchange(channel, channel, header, "READY\n"))
 		return false;
 	for (int i = 0; args[i]; i++) {
-		if (!write_all(request, args[i], strlen(args[i]) + 1))
+		if (!write_all(channel, args[i], strlen(args[i]) + 1))
 			return false;
 	}
-	if (with_input && !send_input(request))
+	if (with_input && !send_input(channel, input))
 		return false;
 
 	for (;;) {
 		size_t i = 0;
 		do {
-			if (i == sizeof(header) - 1 || read(response, &header[i], 1) != 1)
+			if (i == sizeof(header) - 1 || read(channel, &header[i], 1) != 1)
 				return false;
 		} while (header[i++] != '\n');
 		header[i - 1] = '\0';
 		bool diagnostic = !strncmp(header, "DIAG ", 5);
-		FILE *stream = diagnostic ? stderr : stdout;
+		int stream = diagnostic ? STDERR_FILENO : output;
 		if (!diagnostic && strncmp(header, "DATA ", 5) && strncmp(header, "EXIT ", 5))
 			return false;
 		char *end;
@@ -862,13 +873,11 @@ static bool execute_request(int request, int response, char **args, int *result)
 		if (!value || value > sizeof(buffer))
 			return false;
 		while (value) {
-			ssize_t n = read(response, buffer, value);
-			if (n <= 0 || fwrite(buffer, 1, n, stream) != (size_t)n)
+			ssize_t n = read(channel, buffer, value);
+			if (n <= 0 || !write_all(stream, buffer, n))
 				return false;
 			value -= n;
 		}
-		if (fflush(stream) == EOF)
-			return false;
 	}
 }
 
@@ -1088,9 +1097,17 @@ static int manage_session(char *host, bool start) {
 	return 0;
 }
 
-static int worker_session(char *host, int count, char **args) {
+static int worker_session(char *host, int count, char **args, int input, int output) {
 	struct sockaddr_un addr = {0};
 	int client = session_address(host, &addr, false) ? open_session(&addr) : -1;
+	/* Only fall back before sending a request. Never retry an in-flight job. */
+	if (output != STDOUT_FILENO) {
+		if (profile)
+			fprintf(stderr, "[distx] Transport: %s\n", client >= 0 ? "persistent worker" : "SSH");
+		if (client < 0)
+			return run_ssh(host, args, input, output);
+	}
+
 	int channel;
 	pid_t pid = -1;
 	if (client >= 0) {
@@ -1109,7 +1126,7 @@ static int worker_session(char *host, int count, char **args) {
 	int result = 0;
 	bool ok = true;
 	if (args) {
-		ok = execute_request(channel, channel, args, &result);
+		ok = execute_request(channel, args, input, output, &result);
 		if (!ok)
 			fprintf(stderr, "[distx] Worker execution failed. Check the worker version.\n");
 	}
@@ -1162,7 +1179,7 @@ int main(int argc, char *argv[]) {
 			"       distx worker\n"
 			"\nCommands:\n"
 			"  run        Execute a command\n"
-			"  connect    Keep a worker session open for exec and ping\n"
+			"  connect    Reuse one worker for C compilations, exec and ping\n"
 			"  disconnect Close the session after the current command\n"
 			"  exec       Run a worker command with piped or redirected stdin\n"
 			"  ping       Measure worker round trips in one session (default 1)\n"
@@ -1202,14 +1219,14 @@ int main(int argc, char *argv[]) {
 	if (argc >= 4 && !strcmp(argv[1], "exec")) {
 		if (!*argv[2] || argv[2][0] == '-')
 			return usage(argv[0]);
-		return worker_session(argv[2], 0, &argv[3]);
+		return worker_session(argv[2], 0, &argv[3], STDIN_FILENO, STDOUT_FILENO);
 	}
 
 	if (argc >= 3 && !strcmp(argv[1], "ping")) {
 		if (!*argv[2] || argv[2][0] == '-')
 			return usage(argv[0]);
 		if (argc == 3)
-			return worker_session(argv[2], 1, NULL);
+			return worker_session(argv[2], 1, NULL, STDIN_FILENO, STDOUT_FILENO);
 		if (argc != 5 || strcmp(argv[3], "-c"))
 			return usage(argv[0]);
 		char *end;
@@ -1217,7 +1234,7 @@ int main(int argc, char *argv[]) {
 		long count = strtol(argv[4], &end, 10);
 		if (errno || *end || count < 1 || count > INT_MAX)
 			return usage(argv[0]);
-		return worker_session(argv[2], count, NULL);
+		return worker_session(argv[2], count, NULL, STDIN_FILENO, STDOUT_FILENO);
 	}
 
 	if (argc < 3 || strcmp(argv[1], "run") != 0)
