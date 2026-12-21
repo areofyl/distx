@@ -12,6 +12,19 @@
 #include <time.h>
 #include <unistd.h>
 
+static bool profile;
+static double started;
+
+static double now_ms(void) {
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return ts.tv_sec * 1000.0 + ts.tv_nsec / 1000000.0;
+}
+
+static void report_time(const char *stage, double start) {
+	fprintf(stderr, "[distx] %s: %.2f ms\n", stage, now_ms() - start);
+}
+
 static int run_command(char *args[], int input, int output) {
 	pid_t pid = fork();
 
@@ -37,6 +50,16 @@ static int run_command(char *args[], int input, int output) {
 		return 1;
 	}
 	return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+}
+
+static int run_stage(const char *stage, char *args[], int input, int output) {
+	if (!profile)
+		return run_command(args, input, output);
+
+	double start = now_ms();
+	int status = run_command(args, input, output);
+	report_time(stage, start);
+	return status;
 }
 
 static int run_remote(char *host, char *args[], int input, int output) {
@@ -71,7 +94,8 @@ static int run_remote(char *host, char *args[], int input, int output) {
 
 	char *ssh_args[] = {"ssh", "--", host, command, NULL};
 	char *binary_args[] = {"ssh", "-T", "--", host, command, NULL};
-	int status = run_command(output == STDOUT_FILENO ? ssh_args : binary_args, input, output);
+	int status = run_stage("Remote execution (SSH + transfers + command)",
+		output == STDOUT_FILENO ? ssh_args : binary_args, input, output);
 	free(command);
 	return status;
 }
@@ -85,7 +109,7 @@ static int preprocess(char *args[], int count, int dst, int output) {
 	for (int i = 0; i < count; i++)
 		local[i] = strcmp(args[i], "-c") == 0 ? "-E" : args[i];
 	local[dst] = "-";
-	int status = run_command(local, STDIN_FILENO, output);
+	int status = run_stage("Preprocessing", local, STDIN_FILENO, output);
 	free(local);
 	if (!status && lseek(output, 0, SEEK_SET) < 0) {
 		perror("lseek");
@@ -105,7 +129,7 @@ static int run_compressed(char *host, char *remote[], int input, int output) {
 
 	char *encode[] = {"zstd", "-q", "-1", "-c", NULL};
 	char *decode[] = {"zstd", "-q", "-d", "-c", NULL};
-	if (run_command(encode, input, fileno(source)) != 0)
+	if (run_stage("Compression", encode, input, fileno(source)) != 0)
 		goto done;
 	if (fseek(source, 0, SEEK_SET) != 0) {
 		perror("rewind source");
@@ -119,7 +143,7 @@ static int run_compressed(char *host, char *remote[], int input, int output) {
 		status = 1;
 		goto done;
 	}
-	status = run_command(decode, fileno(object), output);
+	status = run_stage("Decompression", decode, fileno(object), output);
 done:
 	if (source)
 		fclose(source);
@@ -295,14 +319,25 @@ static bool can_distribute(struct job *job) {
 	return true;
 }
 
-static int run_on_host(char *host, const struct job *job) {
-	if (job->verbose)
-		fprintf(stderr, "[distx] Executing on %s\n", host);
+static int execute_job(char *host, const struct job *job) {
 	if (strcmp(host, "localhost") == 0)
-		return run_command(job->args, STDIN_FILENO, STDOUT_FILENO);
+		return run_stage("Local execution", job->args, STDIN_FILENO, STDOUT_FILENO);
 	if (job->src)
 		return compile_remote(host, job->args, job->count, job->src, job->dst);
 	return run_remote(host, job->args, STDIN_FILENO, STDOUT_FILENO);
+}
+
+static int run_on_host(char *host, const struct job *job) {
+	if (job->verbose)
+		fprintf(stderr, "[distx] Executing on %s\n", host);
+	if (profile) {
+		fprintf(stderr, "[distx] Host: %s\n", host);
+		report_time("Scheduling", started);
+	}
+	int status = execute_job(host, job);
+	if (profile)
+		report_time("Total", started);
+	return status;
 }
 
 static int open_state(const char *kind, const char *key_text) {
@@ -480,18 +515,19 @@ cleanup:
 }
 
 static int usage(const char *program) {
-	fprintf(stderr, "Usage: %s run [--verbose] [--host <host>] <command> [args...]\n", program);
+	fprintf(stderr, "Usage: %s run [--verbose] [--profile] [--host <host>] <command> [args...]\n", program);
 	return 1;
 }
 
 int main(int argc, char *argv[]) {
 	if (argc == 2 && strcmp(argv[1], "--help") == 0) {
-		puts("Usage: distx run [--verbose] [--host <host>] <command> [args...]\n"
+		puts("Usage: distx run [--verbose] [--profile] [--host <host>] <command> [args...]\n"
 			"\nCommands:\n"
 			"  run        Execute a command\n"
 			"\nOptions:\n"
 			"  --host <host>  Run via SSH or use localhost to run locally\n"
 			"  --verbose      Print the selected host to stderr\n"
+			"  --profile      Print stage timings to stderr\n"
 			"  --help         Show help\n"
 			"  --version      Show version\n"
 			"\nRemote C compilation:\n"
@@ -521,6 +557,9 @@ int main(int argc, char *argv[]) {
 		if (strcmp(argv[i], "--verbose") == 0) {
 			verbose = true;
 			i++;
+		} else if (strcmp(argv[i], "--profile") == 0) {
+			profile = true;
+			i++;
 		} else if (strcmp(argv[i], "--host") == 0) {
 			if (host || i + 1 >= argc || !argv[i + 1][0] || argv[i + 1][0] == '-')
 				return usage(argv[0]);
@@ -533,6 +572,8 @@ int main(int argc, char *argv[]) {
 	if (i == argc)
 		return usage(argv[0]);
 
+	if (profile)
+		started = now_ms();
 	struct job job = {.args = &argv[i], .verbose = verbose, .count = argc - i};
 	if (!can_distribute(&job))
 		return run_on_host("localhost", &job);
