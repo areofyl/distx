@@ -197,35 +197,68 @@ done:
 	return status;
 }
 
-static int run_on_host(char *host, char *args[], bool verbose) {
-	if (verbose)
-		fprintf(stderr, "[distx] Executing on %s\n", host);
-	if (strcmp(host, "localhost") == 0)
-		return run_command(args, STDIN_FILENO, STDOUT_FILENO);
+struct job {
+	char **args;
+	bool verbose;
+	int count, src, dst;
+};
 
-	/* Only intercept single-source C compilations with explicit object paths. */
+/* Decide before scheduling so a link never consumes a worker's turn. */
+static bool can_distribute(struct job *job) {
+	char **args = job->args;
 	const char *compiler = strrchr(args[0], '/');
 	compiler = compiler ? compiler + 1 : args[0];
-	if (!strcmp(compiler, "cc") || !strcmp(compiler, "gcc") || !strcmp(compiler, "clang")) {
-		bool compile = false;
-		int src = 0, dst = 0, i;
-		for (i = 1; args[i]; i++) {
-			if (!strcmp(args[i], "-c")) {
-				compile = true;
-			} else if (!strcmp(args[i], "-o") && args[i + 1] && !dst) {
-				dst = ++i;
-			} else if (args[i][0] != '-') {
-				const char *ext = strrchr(args[i], '.');
-				if (src || !ext || strcmp(ext, ".c"))
-					break;
-				src = i;
-			}
+	if (strcmp(compiler, "cc") && strcmp(compiler, "gcc") && strcmp(compiler, "clang"))
+		return true;
+
+	bool compile = false;
+	bool from_stdin = false;
+	bool explicit_language = false;
+	int src = 0, dst = 0;
+	for (int i = 1; i < job->count; i++) {
+		const char *arg = args[i];
+		if (!strcmp(arg, "-c")) {
+			compile = true;
+		} else if (!strcmp(arg, "-o")) {
+			if (dst || !args[i + 1])
+				return false;
+			dst = ++i;
+		} else if (!strcmp(arg, "-")) {
+			from_stdin = true;
+		} else if (!strcmp(arg, "-x")) {
+			explicit_language = true;
+			if (!args[++i] || strcmp(args[i], "c"))
+				return false;
+		} else if (!strcmp(arg, "-I") || !strcmp(arg, "-D") || !strcmp(arg, "-U")) {
+			if (!args[++i])
+				return false;
+		} else if (!strcmp(arg, "-E") || !strcmp(arg, "-S") || !strncmp(arg, "-M", 2) ||
+			!strcmp(arg, "-fsyntax-only") || !strncmp(arg, "-o", 2)) {
+			return false;
+		} else if (arg[0] != '-') {
+			const char *ext = strrchr(arg, '.');
+			if (src || !ext || strcmp(ext, ".c"))
+				return false;
+			src = i;
 		}
-		if (!args[i] && compile && src && dst && strcmp(args[dst], "-") &&
-			strcmp(args[dst], "/dev/null"))
-			return compile_remote(host, args, i, src, dst);
 	}
-	return run_remote(host, args, STDIN_FILENO, STDOUT_FILENO);
+	if (from_stdin)
+		return compile && !src && dst && !strcmp(args[dst], "/dev/null");
+	if (explicit_language || !compile || !src || !dst || !strcmp(args[dst], "-") || !strcmp(args[dst], "/dev/null"))
+		return false;
+	job->src = src;
+	job->dst = dst;
+	return true;
+}
+
+static int run_on_host(char *host, const struct job *job) {
+	if (job->verbose)
+		fprintf(stderr, "[distx] Executing on %s\n", host);
+	if (strcmp(host, "localhost") == 0)
+		return run_command(job->args, STDIN_FILENO, STDOUT_FILENO);
+	if (job->src)
+		return compile_remote(host, job->args, job->count, job->src, job->dst);
+	return run_remote(host, job->args, STDIN_FILENO, STDOUT_FILENO);
 }
 
 /* Share the next slot across invocations, locking only while picking a host. */
@@ -284,10 +317,10 @@ static int gcd(int a, int b) {
 	return a;
 }
 
-static int run_from_hosts(const char *hosts, char *args[], bool verbose) {
+static int run_from_hosts(const char *hosts, const struct job *job) {
 	const char *whitespace = " \t\n\r\v\f";
 	if (!hosts)
-		return run_on_host("localhost", args, verbose);
+		return run_on_host("localhost", job);
 
 	struct worker {
 		char *host;
@@ -303,7 +336,7 @@ static int run_from_hosts(const char *hosts, char *args[], bool verbose) {
 	}
 
 	if (!count)
-		return run_on_host("localhost", args, verbose);
+		return run_on_host("localhost", job);
 
 	int status = 1;
 	char *list = strdup(hosts);
@@ -351,7 +384,7 @@ static int run_from_hosts(const char *hosts, char *args[], bool verbose) {
 	for (size_t i = 0; i < count; i++) {
 		int slots = workers[i].weight / divisor;
 		if (slot < slots) {
-			status = run_on_host(workers[i].host, args, verbose);
+			status = run_on_host(workers[i].host, job);
 			break;
 		}
 		slot -= slots;
@@ -380,6 +413,7 @@ int main(int argc, char *argv[]) {
 			"  --version      Show version\n"
 			"\nRemote C compilation:\n"
 			"  cc -c file.c -o file.o  Send one source and save the object locally\n"
+			"  make -j12 CC=\"distx run cc\"  Distribute C compilations and link locally\n"
 			"\nEnvironment:\n"
 			"  DISTX_REMOTE_CC  Preprocess locally and use this remote C compiler\n"
 			"  DISTX_HOST     Default host unless --host is given\n"
@@ -415,6 +449,10 @@ int main(int argc, char *argv[]) {
 	if (i == argc)
 		return usage(argv[0]);
 
+	struct job job = {.args = &argv[i], .verbose = verbose, .count = argc - i};
+	if (!can_distribute(&job))
+		return run_on_host("localhost", &job);
+
 	if (!host)
 		host = getenv("DISTX_HOST");
 	if (host && *host) {
@@ -422,8 +460,8 @@ int main(int argc, char *argv[]) {
 			fprintf(stderr, "Invalid DISTX_HOST: host cannot start with '-'\n");
 			return 1;
 		}
-		return run_on_host(host, &argv[i], verbose);
+		return run_on_host(host, &job);
 	}
 
-	return run_from_hosts(getenv("DISTX_HOSTS"), &argv[i], verbose);
+	return run_from_hosts(getenv("DISTX_HOSTS"), &job);
 }
