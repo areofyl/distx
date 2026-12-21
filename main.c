@@ -1,4 +1,6 @@
+#ifndef __OpenBSD__
 #define _POSIX_C_SOURCE 200809L
+#endif
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -575,16 +577,44 @@ cleanup:
 	return status;
 }
 
+/* One request and reply per line, over an existing pipe or SSH session. */
+static int run_worker(void) {
+	char line[64];
+	size_t length = 0;
+	int c;
+	while ((c = getchar()) != EOF) {
+		if (c != '\n') {
+			if (length < sizeof(line))
+				line[length++] = c;
+			continue;
+		}
+		if (length && line[length - 1] == '\r')
+			length--;
+		bool quit = length == 4 && !memcmp(line, "QUIT", 4);
+		bool ping = length == 4 && !memcmp(line, "PING", 4);
+		const char *reply = quit ? "BYE" : ping ? "PONG" : "ERR unknown request";
+		if (puts(reply) == EOF || fflush(stdout) == EOF)
+			return 1;
+		if (quit)
+			return 0;
+		length = 0;
+	}
+	return ferror(stdin) ? 1 : 0;
+}
+
 static int usage(const char *program) {
 	fprintf(stderr, "Usage: %s run [--verbose] [--profile] [--host <host>] <command> [args...]\n", program);
+	fprintf(stderr, "       %s worker\n", program);
 	return 1;
 }
 
 int main(int argc, char *argv[]) {
 	if (argc == 2 && strcmp(argv[1], "--help") == 0) {
 		puts("Usage: distx run [--verbose] [--profile] [--host <host>] <command> [args...]\n"
+			"       distx worker\n"
 			"\nCommands:\n"
 			"  run        Execute a command\n"
+			"  worker     Read PING or QUIT lines from stdin and reply on stdout\n"
 			"\nOptions:\n"
 			"  --host <host>  Run via SSH or use localhost to run locally\n"
 			"  --verbose      Print the selected host to stderr\n"
@@ -607,6 +637,9 @@ int main(int argc, char *argv[]) {
 		puts("distx 0.0.1");
 		return 0;
 	}
+
+	if (argc == 2 && strcmp(argv[1], "worker") == 0)
+		return run_worker();
 
 	if (argc < 3 || strcmp(argv[1], "run") != 0)
 		return usage(argv[0]);
