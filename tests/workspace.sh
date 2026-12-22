@@ -132,6 +132,21 @@ fi
 test "$(cat "$tmp/result")" = other
 grep -q '1 sent, 2 unchanged' "$tmp/log"
 
+# Validate every sibling even when its parent and the manifest are reused.
+mkdir -p nested/src
+printf one > nested/src/a
+printf two > nested/src/b
+remote --sync sh -c 'printf bad > nested/src/b'
+remote --sync cat nested/src/a nested/src/b > "$tmp/result"
+test "$(cat "$tmp/result")" = onetwo
+grep -q '1 sent, 4 unchanged' "$tmp/log"
+remote --sync sh -c 'mv nested/src nested/old'
+remote --sync cat nested/src/a nested/src/b > "$tmp/result"
+test "$(cat "$tmp/result")" = onetwo
+grep -q '2 sent, 3 unchanged' "$tmp/log"
+rm -r nested
+remote --sync sh -c 'test ! -e nested/src'
+
 mv 'data file' renamed
 remote --sync sh -c 'test ! -e "data file" && test -e output && test -e renamed'
 grep -q '1 sent, 2 unchanged, 1 removed' "$tmp/log"
@@ -231,7 +246,7 @@ if remote --no-sync --output file true; then exit 1; fi
 	'printf result; cat > build/profile' < "$distx" > "$tmp/result" 2>"$tmp/log"
 test "$(cat "$tmp/result")" = result
 cmp "$distx" build/profile
-for stage in 'Local workspace scan' 'Workspace sync' 'Remote command' \
+for stage in 'Local workspace scan' 'Workspace sync' 'Worker input validation' 'Remote command' \
 	'Output retrieval (wall)' 'Worker chunking and matching' 'Worker compression' \
 	'Client output read' 'Local reconstruction and verification'; do
 	grep -Fq "$stage" "$tmp/log"
@@ -370,9 +385,14 @@ if [ "${1:-}" = --connected ]; then
 fi
 
 # Failed transfers must not launch a command or follow remote directory symlinks.
-remote --sync sh -c 'ln -s "$HOME" unsafe'
+if [ "${1:-}" != --connected ]; then
+	remote --sync sh -c 'ln -s "$HOME" unsafe'
+fi
 mkdir unsafe
 touch unsafe/outside
+if [ "${1:-}" = --connected ]; then
+	remote --sync sh -c 'mv unsafe original && ln -s "$HOME" unsafe'
+fi
 if remote --sync sh -c 'touch "$HOME/ran"'; then exit 1; fi
 test ! -e "$WORKER/outside"
 test ! -e "$WORKER/ran"

@@ -322,9 +322,9 @@ def request(line, stack):
 				sys.exit("distx: symlink in workspace path " + name)
 		return parent / parts[-1]
 
-	def stamp(path):
+	def stamp(path, dir_fd=None):
 		try:
-			st = path.lstat()
+			st = os.lstat(path, dir_fd=dir_fd)
 		except (FileNotFoundError, NotADirectoryError):
 			return None
 		if not stat.S_ISREG(st.st_mode):
@@ -368,12 +368,39 @@ def request(line, stack):
 		old = json.loads(manifest.read_bytes()) if manifest.exists() else {}
 
 	# Compare both the saved content digest and the worker's current file identity.
+	if profile:
+		start = perf_counter()
 	needed = []
-	for name, info in files.items():
-		record = old.get(name)
-		if not record or info != record[0] or stamp(destination(name)) != record[1]:
-			needed.append(name)
+	# The client walks directories in order. Pin just the current parent for
+	# this validation pass, then close it before any uploads or commands.
+	parent = None
+	with ExitStack() as directory:
+		for name, info in files.items():
+			record = old.get(name)
+			if not record or info != record[0]:
+				needed.append(name)
+				continue
+			folder, _, leaf = name.rpartition('/')
+			if name.startswith('/') or leaf in ('', '.', '..'):
+				sys.exit("distx: invalid workspace path")
+			if folder != parent:
+				directory.close()
+				parent = None
+				path = destination(name)
+				try:
+					fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+				except (FileNotFoundError, NotADirectoryError, PermissionError):
+					# A searchable directory need not be readable.
+					if stamp(path) != record[1]:
+						needed.append(name)
+					continue
+				directory.callback(os.close, fd)
+				parent = folder
+			if stamp(leaf, fd) != record[1]:
+				needed.append(name)
 	removed = old.keys() - files.keys()
+	if profile:
+		timings['validation'] = perf_counter() - start
 	# Cargo reports output paths after compilation. Hint with previous names so
 	# even interactive commands need no extra control messages on their stdin.
 	cargo_paths = project / 'cargo-outputs.json'
@@ -774,6 +801,8 @@ def receive_outputs(proc, output, verbose, stamps, client, cache, profile):
 					reconstruction += perf_counter() - start
 			elif kind == 'done':
 				status, digests, timings = args
+				if profile:
+					report_time('Worker input validation (included in sync)', timings['validation'])
 				if output_start is not None and (pending or unchanged):
 					if timings['snapshot']:
 						report_time('Worker snapshot (included in sync)', timings['snapshot'])
