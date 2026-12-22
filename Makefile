@@ -2,11 +2,23 @@ CFLAGS ?= -Wall -Wextra
 BLAKE3_CFLAGS ?= $(shell pkg-config --cflags libblake3 2>/dev/null)
 BLAKE3_LIBS ?= $(shell pkg-config --libs libblake3 2>/dev/null || echo -lblake3)
 
+PREFIX ?= $(HOME)/.local
+BINDIR ?= $(PREFIX)/bin
+INSTALL ?= install
+
 OBJECTS = build/main.o build/process.o build/compiler.o build/scheduler.o \
 	build/protocol.o build/worker.o build/session.o build/workspace.o
 
 distx: $(OBJECTS)
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $^ $(BLAKE3_LIBS) $(LDLIBS)
+
+.PHONY: install uninstall
+install: distx
+	mkdir -p "$(DESTDIR)$(BINDIR)"
+	$(INSTALL) -m 755 distx "$(DESTDIR)$(BINDIR)/distx"
+
+uninstall:
+	$(RM) "$(DESTDIR)$(BINDIR)/distx"
 
 build/%.o: src/%.c | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c $< -o $@
@@ -18,12 +30,16 @@ build:
 build/chunks.so: src/chunks.c | build
 	$(CC) $(CPPFLAGS) -O3 $(CFLAGS) -fPIC -shared $(LDFLAGS) -o $@ $< -lz $(LDLIBS)
 
+# The Python helper looks for the optional library in the user's home.
 CHUNK_DIR = $(HOME)/.local/lib/distx
-.PHONY: install-chunks test-chunks
+.PHONY: install-chunks uninstall-chunks test-chunks
 install-chunks: build/chunks.so
-	mkdir -p "$(CHUNK_DIR)"
-	install -m 755 $< "$(CHUNK_DIR)/chunks.so.tmp"
-	mv "$(CHUNK_DIR)/chunks.so.tmp" "$(CHUNK_DIR)/chunks.so"
+	mkdir -p "$(DESTDIR)$(CHUNK_DIR)"
+	$(INSTALL) -m 755 $< "$(DESTDIR)$(CHUNK_DIR)/chunks.so.tmp"
+	mv "$(DESTDIR)$(CHUNK_DIR)/chunks.so.tmp" "$(DESTDIR)$(CHUNK_DIR)/chunks.so"
+
+uninstall-chunks:
+	$(RM) "$(DESTDIR)$(CHUNK_DIR)/chunks.so"
 
 test-chunks: build/chunks.so
 	@sh tests/chunks.sh
