@@ -140,15 +140,29 @@ if [ "${1:-}" = --connected ]; then
 else
 	if grep -q 'sent in one request' "$tmp/log"; then exit 1; fi
 fi
-# A file of the right size with different contents must be repaired.
-printf 'X' | dd of='build/my file' bs=1 count=1 conv=notrunc 2>/dev/null
+# Only a connected worker can reuse a fingerprint across requests.
 remote --output 'build/my file' true
+remote --output 'build/my file' true
+if [ "${1:-}" = --connected ]; then
+	grep -q 'Reused fingerprint for build/my file' "$tmp/log"
+else
+	if grep -q 'Reused fingerprint' "$tmp/log"; then exit 1; fi
+fi
+
+# Same-size edits must invalidate the cache even if mtime is restored.
+touch -r 'build/my file' "$tmp/timestamp"
+printf 'X' | dd of='build/my file' bs=1 count=1 conv=notrunc 2>/dev/null
+touch -r "$tmp/timestamp" 'build/my file'
+remote --output 'build/my file' true
+if grep -q 'Reused fingerprint' "$tmp/log"; then exit 1; fi
 grep -q 'Retrieved build/my file' "$tmp/log"
 cmp "$distx" 'build/my file'
 # Match executable permissions even when the bytes are identical.
+remote --output 'build/my file' true
 chmod +x 'build/my file'
 remote --output 'build/my file' true
 test ! -x 'build/my file'
+if grep -q 'Reused fingerprint' "$tmp/log"; then exit 1; fi
 status=0
 remote --output 'build/my file' sh -c 'echo bad > "build/my file"; exit 37' || status=$?
 test "$status" -eq 37
@@ -180,9 +194,13 @@ cmp payload build/plain
 # A moved block, a repeated block and a new tail all use the old file as a basis.
 python3 -c 'import sys; sys.stdout.buffer.write(b"A"*16384 + b"B"*16384 + b"C"*16384)' > payload
 remote --output build/delta cp payload build/delta
+remote --output build/delta true
 python3 -c 'import sys; sys.stdout.buffer.write(b"B"*16384 + b"A"*16384 + b"B"*16384 + b"tail")' > payload
 DISTX_COMPRESS=0 remote --output build/delta cp payload build/delta
 grep -q '116 bytes transferred for 49156 bytes, 49152 reused locally' "$tmp/log"
+if [ "${1:-}" = --connected ]; then
+	grep -q 'Reused fingerprint for build/delta' "$tmp/log"
+fi
 cmp payload build/delta
 
 # A local edit after the client advertises its blocks must not install a bad file.

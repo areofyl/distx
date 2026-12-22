@@ -433,7 +433,33 @@ def copy_record(stream, dest, size):
 		size -= len(data)
 	dest.flush()
 
-def local_artifacts(candidates, output, cargo):
+def artifact_stamp(st):
+	return (st.st_dev, st.st_ino, st.st_mode, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+def local_fingerprint(f, name, st, cache, verbose):
+	stamp = artifact_stamp(st)
+	if cache:
+		path = os.path.abspath(name)
+		slot = cache[hash(path) % len(cache)]
+		# The hash selects a slot only. Compare the full key before reuse.
+		key = json.dumps([path, stamp]).encode() + b'\n'
+		if slot[:len(key)] == key:
+			if verbose:
+				print(f'[distx] Reused fingerprint for {name}', file=sys.stderr)
+			slot.seek(len(key))
+			return json.loads(slot.readline())
+
+	signatures = []
+	digest = fingerprint(f, signatures, st.st_size)
+	if artifact_stamp(os.fstat(f.fileno())) != stamp:
+		sys.exit('distx: local output changed during fingerprinting: ' + name)
+	if cache:
+		record = key + json.dumps([digest, signatures]).encode() + b'\n'
+		if len(record) <= len(slot):
+			slot[:len(record)] = record
+	return digest, signatures
+
+def local_artifacts(candidates, output, cargo, cache, verbose):
 	known, stamps = {}, {}
 	for name in candidates:
 		if name != output and not (cargo and name.startswith('target/')):
@@ -443,10 +469,9 @@ def local_artifacts(candidates, output, cargo):
 			continue
 		with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), 'rb') as f:
 			st = os.fstat(f.fileno())
-			signatures = []
-			digest = fingerprint(f, signatures, st.st_size)
+			stamps[name] = artifact_stamp(st)
+			digest, signatures = local_fingerprint(f, name, st, cache, verbose)
 			known[name] = [st.st_size, bool(st.st_mode & 0o111), digest, signatures]
-			stamps[name] = (st.st_dev, st.st_ino, st.st_ctime_ns)
 	return known, stamps
 
 def receive_outputs(proc, output, verbose, stamps, client):
@@ -505,7 +530,7 @@ def receive_outputs(proc, output, verbose, stamps, client):
 			sys.exit('distx: missing build output')
 		for name in unchanged:
 			st = output_path(name).stat()
-			if stamps[name] != (st.st_dev, st.st_ino, st.st_ctime_ns):
+			if stamps[name] != artifact_stamp(st):
 				sys.exit('distx: local output changed during build: ' + name)
 			if verbose:
 				print(f'[distx] Unchanged {name} (download skipped)', file=sys.stderr)
@@ -526,7 +551,7 @@ def receive_outputs(proc, output, verbose, stamps, client):
 def ssh_command(host):
 	return ['ssh', '-T', '--', host, 'python3 -I -c ' + shlex.quote(RECEIVER)]
 
-def workspace(manifest, host, verbose, output, command, worker=None, client=None):
+def workspace(manifest, host, verbose, output, command, worker=None, client=None, cache=None):
 	files, times = read_manifest(manifest)
 	if not host:
 		for name, info in files.items():
@@ -551,7 +576,7 @@ def workspace(manifest, host, verbose, output, command, worker=None, client=None
 		inline = None
 		if worker is not None and output and (os.isatty(0) or os.path.samestat(
 				os.fstat(0), os.stat(os.devnull))):
-			inline, stamps = local_artifacts([output], output, cargo)
+			inline, stamps = local_artifacts([output], output, cargo, cache, verbose == '1')
 		header = [key, files, command, output, cargo, compress, version, inline]
 		proc.stdin.write(json.dumps(header).encode() + b'\n')
 		proc.stdin.flush()
@@ -563,7 +588,7 @@ def workspace(manifest, host, verbose, output, command, worker=None, client=None
 			sys.exit(response[1])
 		needed, removed, candidates = response
 		if inline is None:
-			known, stamps = local_artifacts(candidates, output, cargo)
+			known, stamps = local_artifacts(candidates, output, cargo, cache, verbose == '1')
 			proc.stdin.write(json.dumps(known).encode() + b'\n')
 		sent = 0
 		for name in needed:
@@ -609,7 +634,7 @@ def receive_fd(sock, allow_eof=False):
 		raise ValueError('missing workspace descriptor')
 	return fds[0]
 
-def local_request(client, host, worker):
+def local_request(client, host, worker, cache):
 	client.sendall(b'W')
 	for target in range(3):
 		fd = receive_fd(client)
@@ -628,9 +653,13 @@ def local_request(client, host, worker):
 	os.environb.clear()
 	os.environb.update(entry.split(b'=', 1) for entry in fields[:end])
 	command = [os.fsdecode(arg) for arg in fields[end+1:-1]]
-	return workspace(manifest, host, verbose.decode(), os.fsdecode(output), command, worker, client)
+	return workspace(manifest, host, verbose.decode(), os.fsdecode(output), command, worker, client, cache)
 
 def serve(host):
+	# The broker serializes requests. Shared anonymous mappings let successive
+	# forked children reuse signatures without writing them to the project.
+	import mmap
+	cache = [mmap.mmap(-1, 1024 * 1024) for _ in range(8)]
 	ssh = ssh_command(host)
 	ssh[-1] += ' ' + hashlib.sha256(RECEIVER.encode()).hexdigest()
 	# Only the child touches the SSH streams. Fork after imports so requests
@@ -649,7 +678,7 @@ def serve(host):
 				pid = os.fork()
 				if pid == 0:
 					try:
-						status = local_request(client, host, worker)
+						status = local_request(client, host, worker, cache)
 						client.sendall(bytes([status]))
 						os._exit(0)
 					except BaseException as error:
