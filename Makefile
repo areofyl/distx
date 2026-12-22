@@ -56,7 +56,7 @@ test: $(TEST_OBJECTS) | test-sync
 	./.distx-test/check
 
 # Recompile the sample every time, keeping just one entry point for the linker.
-$(TEST_OBJECTS): .distx-test/%.o: test.c distx | .distx-test
+$(TEST_OBJECTS): .distx-test/%.o: tests/test.c distx | .distx-test
 	$(TEST_CC) $(CPPFLAGS) $(CFLAGS) $(if $(filter-out main,$*),-Dmain=sample_$*) -c $< -o $@
 
 .distx-test:
@@ -78,14 +78,16 @@ benchmark: $(BENCH_OBJECTS)
 	@./.distx-test/benchmark
 	@echo "Benchmark passed ($(FILES) files, $$(($(FILES) * $(BENCH_FUNCTIONS))) functions)."
 
-$(BENCH_OBJECTS): .distx-test/bench-%.o: benchmark.awk distx | .distx-test
+$(BENCH_OBJECTS): .distx-test/bench-%.o: benchmarks/benchmark.awk distx | .distx-test
 	@awk -v unit=$* -v units=$(FILES) -v functions=$(BENCH_FUNCTIONS) -f $< > $(@:.o=.c)
 	@$(TEST_CC) $(CPPFLAGS) $(CFLAGS) -O2 -c $(@:.o=.c) -o $@
 
 endif
 
+# Keep saved benchmark inputs and measurements in .distx-test subdirectories.
 clean:
-	$(RM) distx $(OBJECTS) build/sync.inc build/chunks.so
+	$(RM) distx $(OBJECTS) build/sync.inc build/sync.inc.tmp build/chunks.so
+	$(RM) test test.o test-arm.o test.bc returned.o
 	$(RM) $(TEST_OBJECTS) .distx-test/check
 	$(RM) .distx-test/bench-*.o .distx-test/bench-*.c .distx-test/benchmark
 
@@ -93,15 +95,15 @@ clean:
 .PHONY: compare
 compare: export JOBS ?= $(or $(patsubst -j%,%,$(filter -j%,$(MAKEFLAGS))),12)
 compare: distx
-	@python3 -u compare.py "$(MAKE)"
+	@python3 -u benchmarks/compare.py "$(MAKE)"
 
 # Replay two saved outputs offline, e.g. make benchmark-delta BEFORE=old AFTER=new RUNS=5
 .PHONY: benchmark-delta benchmark-delta-sizes benchmark-delta-patches
 benchmark-delta:
-	@python3 -B benchmark_delta.py
+	@python3 -B benchmarks/benchmark_delta.py
 
 benchmark-delta-sizes:
-	@python3 -B benchmark_delta.py --compare-sizes
+	@python3 -B benchmarks/benchmark_delta.py --compare-sizes
 
 benchmark-delta-patches:
-	@python3 -B benchmark_delta.py --compare-patches
+	@python3 -B benchmarks/benchmark_delta.py --compare-patches

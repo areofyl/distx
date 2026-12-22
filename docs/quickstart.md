@@ -39,7 +39,7 @@ Check that the preview lists just a hash and `test.c`.
 
 ```sh
 distx="$PWD/distx"
-demo=$(mktemp -d) && cp test.c "$demo/" && cd "$demo"
+demo=$(mktemp -d) && cp tests/test.c "$demo/" && cd "$demo"
 "$distx" sync --dry-run .
 ```
 

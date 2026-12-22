@@ -9,6 +9,9 @@ from pathlib import Path
 from statistics import median
 from time import perf_counter
 
+if not __package__:
+	sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
 from src import sync
 
 

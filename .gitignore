@@ -1,3 +1,10 @@
 /distx
 /build/
 /.distx-test/
+/test
+/a.out
+*.o
+*.bc
+*.a
+*.so
+__pycache__/

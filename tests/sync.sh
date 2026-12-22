@@ -38,15 +38,15 @@ done
 dd if=/dev/zero of="$tmp/old file" bs=8192 count=1 2>/dev/null
 (cat "$tmp/old file"; printf abc) > "$tmp/new file"
 BEFORE="$tmp/old file" AFTER="$tmp/new file" RUNS=2 DISTX_COMPRESS=0 \
-	python3 -B benchmark_delta.py > "$tmp/result"
+	python3 -B benchmarks/benchmark_delta.py > "$tmp/result"
 grep -Eq '^Delta transfer +55 bytes' "$tmp/result"
 grep -Eq '^Reused locally +8,192 of 8,195 bytes' "$tmp/result"
 # With zero-filled input the cuts land at each cap. Each extra reference costs 12 bytes.
 BEFORE="$tmp/old file" AFTER="$tmp/new file" RUNS=2 DISTX_COMPRESS=0 \
-	python3 -B benchmark_delta.py --compare-sizes > "$tmp/result"
+	python3 -B benchmarks/benchmark_delta.py --compare-sizes > "$tmp/result"
 awk '$1 ~ /^[1248]$/ {print $1, $2, $4, $5}' "$tmp/result" > "$tmp/sizes"
 printf '1 8 139 8,192\n2 4 91 8,192\n4 2 67 8,192\n8 1 55 8,192\n' | cmp - "$tmp/sizes"
-BEFORE="$tmp/new file" AFTER="$tmp/new file" RUNS=1 python3 -B benchmark_delta.py > "$tmp/result"
+BEFORE="$tmp/new file" AFTER="$tmp/new file" RUNS=1 python3 -B benchmarks/benchmark_delta.py > "$tmp/result"
 grep -Eq '^Delta transfer +0 bytes' "$tmp/result"
 
 python3 -B - <<'PY'
@@ -55,7 +55,7 @@ from random import Random
 from tempfile import TemporaryFile
 import zlib
 
-from benchmark_delta import replay
+from benchmarks.benchmark_delta import replay
 from src import sync
 
 # A large stdout buffer must release compressed records before the worker
