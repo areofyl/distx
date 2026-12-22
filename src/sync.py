@@ -15,6 +15,7 @@ import threading
 # Shared by the embedded SSH receiver and client.
 TRANSFER = r'''
 import hashlib
+import os
 import re
 import struct
 from time import perf_counter
@@ -58,13 +59,29 @@ def artifact_block(size):
 	# Power-of-two caps keep signatures bounded as binaries grow.
 	return 1 << min(20, max(13, (size // 2048).bit_length()))
 
-def chunk_end(data, limit):
+def python_chunk_end(data, limit):
 	for candidate in CANDIDATE.finditer(data, limit // 8 - 1, limit):
 		end = candidate.end()
 		mask = limit // (16 if end < limit // 2 else 128) - 1
 		if not zlib.crc32(data[end-32:end]) & mask:
 			return end
 	return min(len(data), limit)
+
+def load_chunk_end():
+	# Never search the project or the current directory for native code.
+	path = os.path.expanduser('~/.local/lib/distx/chunks.so')
+	if os.path.isabs(path) and os.path.isfile(path):
+		try:
+			import ctypes
+			scan = ctypes.CDLL(path).distx_chunk_end_v1
+			scan.argtypes = (ctypes.c_char_p, ctypes.c_size_t, ctypes.c_size_t)
+			scan.restype = ctypes.c_size_t
+			return lambda data, limit: scan(data, len(data), limit)
+		except (ImportError, OSError, AttributeError):
+			pass
+	return python_chunk_end
+
+chunk_end = load_chunk_end()
 
 def chunks(stream, size, limit):
 	buffer = b''

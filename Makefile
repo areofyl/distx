@@ -14,6 +14,20 @@ build/%.o: src/%.c | build
 build:
 	mkdir -p $@
 
+# Optional on either end of the artifact transfer. Build for that machine.
+build/chunks.so: src/chunks.c | build
+	$(CC) $(CPPFLAGS) -O3 $(CFLAGS) -fPIC -shared $(LDFLAGS) -o $@ $< -lz $(LDLIBS)
+
+CHUNK_DIR = $(HOME)/.local/lib/distx
+.PHONY: install-chunks test-chunks
+install-chunks: build/chunks.so
+	mkdir -p "$(CHUNK_DIR)"
+	install -m 755 $< "$(CHUNK_DIR)/chunks.so.tmp"
+	mv "$(CHUNK_DIR)/chunks.so.tmp" "$(CHUNK_DIR)/chunks.so"
+
+test-chunks: build/chunks.so
+	@sh tests/chunks.sh
+
 build/main.o: src/process.h src/protocol.h src/scheduler.h src/session.h src/workspace.h
 build/workspace.o: CPPFLAGS += $(BLAKE3_CFLAGS)
 build/workspace.o: src/workspace.h src/process.h src/session.h build/sync.inc
@@ -71,7 +85,7 @@ $(BENCH_OBJECTS): .distx-test/bench-%.o: benchmark.awk distx | .distx-test
 endif
 
 clean:
-	$(RM) distx $(OBJECTS) build/sync.inc
+	$(RM) distx $(OBJECTS) build/sync.inc build/chunks.so
 	$(RM) $(TEST_OBJECTS) .distx-test/check
 	$(RM) .distx-test/bench-*.o .distx-test/bench-*.c .distx-test/benchmark
 
