@@ -1,10 +1,23 @@
 CFLAGS ?= -Wall -Wextra
 
-distx: main.o
-	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $< $(LDLIBS)
+OBJECTS = build/main.o build/process.o build/compiler.o build/scheduler.o \
+	build/protocol.o build/worker.o build/session.o
 
-main.o: main.c
+distx: $(OBJECTS)
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $^ $(LDLIBS)
+
+build/%.o: src/%.c | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c $< -o $@
+
+build:
+	mkdir -p $@
+
+build/main.o: src/process.h src/protocol.h src/scheduler.h src/session.h
+build/process.o: src/process.h
+build/compiler.o: src/compiler.h src/process.h src/session.h
+build/scheduler.o: src/scheduler.h src/compiler.h src/process.h
+build/protocol.o build/worker.o: src/protocol.h
+build/session.o: src/session.h src/process.h src/protocol.h
 
 TEST_CC = ./distx run --verbose cc
 TEST_OBJECTS = $(addprefix .distx-test/,$(addsuffix .o,main 1 2 3 4 5 6 7 8 9 10 11))
@@ -44,7 +57,7 @@ $(BENCH_OBJECTS): .distx-test/bench-%.o: benchmark.awk distx | .distx-test
 endif
 
 clean:
-	$(RM) distx main.o
+	$(RM) distx $(OBJECTS)
 	$(RM) $(TEST_OBJECTS) .distx-test/check
 	$(RM) .distx-test/bench-*.o .distx-test/bench-*.c .distx-test/benchmark
 

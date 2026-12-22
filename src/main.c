@@ -1,0 +1,119 @@
+#ifndef __OpenBSD__
+#define _POSIX_C_SOURCE 200809L
+#endif
+
+#include "process.h"
+#include "protocol.h"
+#include "scheduler.h"
+#include "session.h"
+
+#include <errno.h>
+#include <limits.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+static int usage(const char *program) {
+	fprintf(stderr, "Usage: %s run [--verbose] [--profile] [--host <host>] <command> [args...]\n", program);
+	fprintf(stderr, "       %s connect|disconnect <host>\n", program);
+	fprintf(stderr, "       %s exec <host> <command> [args...]\n", program);
+	fprintf(stderr, "       %s ping <host> [-c count]\n", program);
+	fprintf(stderr, "       %s worker\n", program);
+	return 1;
+}
+
+int main(int argc, char *argv[]) {
+	if (argc == 2 && strcmp(argv[1], "--help") == 0) {
+		puts("Usage: distx run [--verbose] [--profile] [--host <host>] <command> [args...]\n"
+			"       distx connect|disconnect <host>\n"
+			"       distx exec <host> <command> [args...]\n"
+			"       distx ping <host> [-c count]\n"
+			"       distx worker\n"
+			"\nCommands:\n"
+			"  run        Execute a command\n"
+			"  connect    Reuse one worker for C compilations, exec and ping\n"
+			"  disconnect Close the session after the current command\n"
+			"  exec       Run a worker command with piped or redirected stdin\n"
+			"  ping       Measure worker round trips in one session (default 1)\n"
+			"  worker     Serve PING, EXEC, EXECV, EXECI and QUIT on stdin\n"
+			"\nOptions:\n"
+			"  --host <host>  Run via SSH or use localhost to run locally\n"
+			"  --verbose      Print the selected host to stderr\n"
+			"  --profile      Print timings to stderr (worker detail uses Perl Time::HiRes)\n"
+			"  --help         Show help\n"
+			"  --version      Show version\n"
+			"\nRemote C compilation:\n"
+			"  cc -c file.c -o file.o  Send one source and save the object locally\n"
+			"  make -j12 CC=\"distx run cc\"  Distribute C compilations and link locally\n"
+			"\nEnvironment:\n"
+			"  DISTX_REMOTE_CC  Preprocess locally and use this remote C compiler\n"
+			"  DISTX_COMPRESS   Set to 1 to compress remote C transfers with zstd\n"
+			"  DISTX_HOST     Default host unless --host is given\n"
+			"  DISTX_HOSTS    Use available host[/slots] entries (default 1 per host)\n"
+			"                 Example: DISTX_HOSTS=\"localhost/4 foo/8\"");
+		return 0;
+	}
+
+	if (argc == 2 && strcmp(argv[1], "--version") == 0) {
+		puts("distx 0.0.1");
+		return 0;
+	}
+
+	if (argc == 2 && strcmp(argv[1], "worker") == 0)
+		return run_worker();
+
+	if (argc == 3 && (!strcmp(argv[1], "connect") || !strcmp(argv[1], "disconnect"))) {
+		if (!*argv[2] || argv[2][0] == '-')
+			return usage(argv[0]);
+		return manage_session(argv[2], !strcmp(argv[1], "connect"));
+	}
+
+	if (argc >= 4 && !strcmp(argv[1], "exec")) {
+		if (!*argv[2] || argv[2][0] == '-')
+			return usage(argv[0]);
+		return worker_session(argv[2], 0, &argv[3], STDIN_FILENO, STDOUT_FILENO);
+	}
+
+	if (argc >= 3 && !strcmp(argv[1], "ping")) {
+		if (!*argv[2] || argv[2][0] == '-')
+			return usage(argv[0]);
+		if (argc == 3)
+			return worker_session(argv[2], 1, NULL, STDIN_FILENO, STDOUT_FILENO);
+		if (argc != 5 || strcmp(argv[3], "-c"))
+			return usage(argv[0]);
+		char *end;
+		errno = 0;
+		long count = strtol(argv[4], &end, 10);
+		if (errno || *end || count < 1 || count > INT_MAX)
+			return usage(argv[0]);
+		return worker_session(argv[2], count, NULL, STDIN_FILENO, STDOUT_FILENO);
+	}
+
+	if (argc < 3 || strcmp(argv[1], "run") != 0)
+		return usage(argv[0]);
+
+	bool verbose = false;
+	char *host = NULL;
+	int i = 2;
+	while (i < argc) {
+		if (strcmp(argv[i], "--verbose") == 0) {
+			verbose = true;
+			i++;
+		} else if (strcmp(argv[i], "--profile") == 0) {
+			enable_profiling();
+			i++;
+		} else if (strcmp(argv[i], "--host") == 0) {
+			if (host || i + 1 >= argc || !argv[i + 1][0] || argv[i + 1][0] == '-')
+				return usage(argv[0]);
+			host = argv[i + 1];
+			i += 2;
+		} else {
+			break;
+		}
+	}
+	if (i == argc)
+		return usage(argv[0]);
+
+	return run_job(host, &argv[i], argc - i, verbose);
+}
