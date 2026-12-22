@@ -61,6 +61,23 @@ grep -q '3 sent, 0 unchanged' "$tmp/log"
 remote make > "$tmp/result"
 grep -q '0 sent, 3 unchanged' "$tmp/log"
 if [ "${1:-}" = --connected ]; then
+	grep -q 'Reused workspace manifest' "$tmp/log"
+	# A timestamp-only change and an ignored file must leave the digest intact.
+	touch 'data file'
+	echo ignored > ignored
+	remote make > "$tmp/result"
+	grep -q 'Reused workspace manifest' "$tmp/log"
+	# An independent sync can replace the worker manifest between requests.
+	# The next command should request the full list and execute exactly once.
+	for manifest in "$WORKER"/.distx/workspaces/*/manifest.json; do
+		cp "$manifest" "$tmp/manifest"
+		mv "$tmp/manifest" "$manifest"
+	done
+	remote --sync sh -c 'echo run >> "$HOME/count"'
+	test "$(wc -l < "$WORKER/count")" -eq 1
+	if grep -q 'Reused workspace manifest' "$tmp/log"; then exit 1; fi
+	remote make > "$tmp/result"
+	grep -q 'Reused workspace manifest' "$tmp/log"
 	remote --sync sh -c 'echo "$PPID"' > "$tmp/pid"
 	grep -q 'persistent workspace worker' "$tmp/log"
 	status=0
@@ -88,10 +105,14 @@ if [ "${1:-}" = --connected ]; then
 fi
 printf other > 'data file'
 remote make > "$tmp/result"
+if grep -q 'Reused workspace manifest' "$tmp/log"; then exit 1; fi
 test "$(cat "$tmp/result")" = other
 grep -q '1 sent, 2 unchanged' "$tmp/log"
 remote --sync sh -c 'test ! -e ignored && test ! -e .env && echo changed > "data file"'
 remote --sync cat 'data file' > "$tmp/result"
+if [ "${1:-}" = --connected ]; then
+	grep -q 'Reused workspace manifest' "$tmp/log"
+fi
 test "$(cat "$tmp/result")" = other
 grep -q '1 sent, 2 unchanged' "$tmp/log"
 

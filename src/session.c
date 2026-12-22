@@ -141,7 +141,7 @@ int open_workspace(char *host, int manifest) {
 		return -1;
 	signal(SIGPIPE, SIG_IGN);
 	char reply;
-	if (write(fd, "L", 1) != 1 || read(fd, &reply, 1) != 1 || reply != 'W') {
+	if (write(fd, "M", 1) != 1 || read(fd, &reply, 1) != 1 || reply != 'W') {
 		close(fd);
 		return -1;
 	}
@@ -195,7 +195,7 @@ static void serve_session(char *host, int listener, const char *path, int ready)
 				disconnect = client;
 				break;
 			}
-			if (op == 'L') {
+			if (op == 'M') {
 				if (workspace < 0)
 					helper = start_worker(host, &workspace, listener, client, true);
 				if (workspace >= 0 && (pass_channel(workspace, client) < 0 ||

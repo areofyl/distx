@@ -6,6 +6,7 @@
 #include "process.h"
 #include "session.h"
 
+#include <arpa/inet.h>
 #include <blake3.h>
 #include <dirent.h>
 #include <errno.h>
@@ -15,6 +16,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -144,6 +146,30 @@ _Noreturn void exec_workspace_worker(char *host) {
 	_exit(127);
 }
 
+/* The helper filters ignored paths and outputs before returning the canonical
+ * manifest to this process, which already links libblake3. */
+static bool hash_manifest(int fd, FILE *request) {
+	uint32_t length;
+	if (recv(fd, &length, sizeof(length), MSG_WAITALL) != sizeof(length))
+		return false;
+
+	blake3_hasher hasher;
+	blake3_hasher_init(&hasher);
+	unsigned char buffer[64 * 1024];
+	size_t remaining = ntohl(length);
+	while (remaining) {
+		size_t chunk = remaining < sizeof(buffer) ? remaining : sizeof(buffer);
+		ssize_t n = read(fd, buffer, chunk);
+		if (n <= 0)
+			return false;
+		blake3_hasher_update(&hasher, buffer, n);
+		remaining -= n;
+	}
+	unsigned char digest[BLAKE3_OUT_LEN];
+	blake3_hasher_finalize(&hasher, digest, sizeof(digest));
+	return fwrite(digest, 1, sizeof(digest), request) == sizeof(digest) && !fflush(request);
+}
+
 /* Keep local invocation data off the SSH connection. NUL separators preserve
  * empty arguments, whitespace and newlines. Keep the socket open until done. */
 static int connected_workspace(int fd, char *args[], bool verbose, char *output) {
@@ -175,7 +201,8 @@ static int connected_workspace(int fd, char *args[], bool verbose, char *output)
 		fprintf(request, "%s%c", *args, 0);
 
 	unsigned char status;
-	if (ferror(request) || fflush(request) || read(fd, &status, 1) != 1) {
+	if (ferror(request) || fflush(request) || !hash_manifest(fd, request) ||
+		read(fd, &status, 1) != 1) {
 		fprintf(stderr, "distx: local workspace helper failed\n");
 		status = 1;
 	}

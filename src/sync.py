@@ -189,6 +189,7 @@ def remember_signatures(outputs):
 		return list(signature_cache)
 
 def request(line, stack):
+	global manifest_cache
 	def destination(name, create=False):
 		parts = name.split('/')
 		if any(part in ('', '.', '..') for part in parts):
@@ -223,7 +224,17 @@ def request(line, stack):
 	stack.callback(os.close, lock)
 	root = private_dir(project / 'tree')
 	manifest = project / 'manifest.json'
-	old = json.loads(manifest.read_bytes()) if manifest.exists() else {}
+	# A second session can replace this workspace while we are idle. Trust
+	# the last snapshot only while the on-disk manifest is still the same.
+	digest = read_exact(source, 32) if persistent else None
+	if (files is None and manifest_cache is not None and
+			manifest_cache[:3] == (key, digest, stamp(manifest))):
+		files, old = manifest_cache[3:]
+	else:
+		if files is None:
+			print(json.dumps(['manifest']), flush=True)
+			files = json.loads(source.readline())
+		old = json.loads(manifest.read_bytes()) if manifest.exists() else {}
 
 	# Compare both the saved content digest and the worker's current file identity.
 	needed = []
@@ -278,6 +289,8 @@ def request(line, stack):
 			saved = Path(staging) / 'manifest'
 			saved.write_text(json.dumps(current))
 			os.replace(saved, manifest)
+	if persistent:
+		manifest_cache = (key, digest, stamp(manifest), files, current)
 	print('READY', flush=True)
 	command_input = subprocess.DEVNULL if inline else None
 	if persistent and not inline:
@@ -373,6 +386,7 @@ def request(line, stack):
 		status = 127 if isinstance(e, FileNotFoundError) else 126
 	print(json.dumps(['done', status, cache_update]), flush=True)
 
+manifest_cache = None
 signature_cache = {}
 source = sys.stdin.buffer
 persistent = len(sys.argv) > 1
@@ -459,6 +473,8 @@ class ArtifactCache:
 	# These anonymous mappings live only as long as the SSH worker.
 	def __init__(self):
 		import mmap
+		# Workspace key and BLAKE3 digest of the last acknowledged sync.
+		self.manifest = mmap.mmap(-1, 64)
 		self.slots = [mmap.mmap(-1, 1024 * 1024) for _ in range(CACHE_SLOTS)]
 		self.remote = mmap.mmap(-1, 65 * CACHE_SLOTS)
 		self.remote[:] = b" " * len(self.remote)
@@ -621,13 +637,31 @@ def workspace(manifest, host, verbose, output, command, worker=None, client=None
 		if worker is not None and output and (os.isatty(0) or os.path.samestat(
 				os.fstat(0), os.stat(os.devnull))):
 			inline, stamps = local_artifacts([output], output, cargo, cache, verbose == '1')
-		header = [key, files, command, output, cargo, compress, version, inline]
+		reuse_manifest = False
+		if worker is not None:
+			# Exclude mtimes and sort paths so only build inputs affect the digest.
+			payload = json.dumps(files, sort_keys=True, separators=(',', ':')).encode()
+			client.sendall(struct.pack('!I', len(payload)) + payload)
+			digest = client.recv(32, socket.MSG_WAITALL)
+			if len(digest) != 32:
+				sys.exit('distx: missing manifest digest')
+			snapshot = bytes.fromhex(key) + digest
+			reuse_manifest = cache.manifest[:] == snapshot
+		header = [key, None if reuse_manifest else files, command, output, cargo, compress, version, inline]
 		proc.stdin.write(json.dumps(header).encode() + b'\n')
+		if worker is not None:
+			proc.stdin.write(digest)
 		proc.stdin.flush()
 		reply = proc.stdout.readline()
 		if not reply:
 			sys.exit('distx: no workspace response. Check SSH and Python 3 on the host.')
 		response = json.loads(reply)
+		manifest_retry = reuse_manifest and response == ['manifest']
+		if manifest_retry:
+			reuse_manifest = False
+			proc.stdin.write(payload + b'\n')
+			proc.stdin.flush()
+			response = json.loads(proc.stdout.readline())
 		if response[0] == 'error':
 			sys.exit(response[1])
 		needed, removed, candidates = response
@@ -654,10 +688,14 @@ def workspace(manifest, host, verbose, output, command, worker=None, client=None
 			if reply.startswith(b'["error",'):
 				sys.exit(json.loads(reply)[1])
 			sys.exit('distx: workspace synchronization failed')
+		if worker is not None:
+			cache.manifest[:] = snapshot
 		if verbose == '1':
+			if reuse_manifest:
+				print('[distx] Reused workspace manifest (32-byte digest)', file=sys.stderr)
 			print(f'[distx] Sync: {len(needed)} sent, {len(files)-len(needed)} unchanged, '
 				f'{removed} removed', file=sys.stderr)
-			if inline is not None and not needed:
+			if inline is not None and not needed and not manifest_retry:
 				print('[distx] Sync and build sent in one request', file=sys.stderr)
 			if needed:
 				total = sum(files[name][2] for name in needed)
