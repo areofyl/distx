@@ -1,3 +1,3 @@
 distx
 
-build stuff on another machine.
+Build stuff on another machine! It's also language agnostic and faster than distcc!
