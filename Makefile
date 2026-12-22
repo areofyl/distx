@@ -1,10 +1,12 @@
 CFLAGS ?= -Wall -Wextra
+BLAKE3_CFLAGS ?= $(shell pkg-config --cflags libblake3 2>/dev/null)
+BLAKE3_LIBS ?= $(shell pkg-config --libs libblake3 2>/dev/null || echo -lblake3)
 
 OBJECTS = build/main.o build/process.o build/compiler.o build/scheduler.o \
 	build/protocol.o build/worker.o build/session.o build/workspace.o
 
 distx: $(OBJECTS)
-	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $^ $(LDLIBS)
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $^ $(BLAKE3_LIBS) $(LDLIBS)
 
 build/%.o: src/%.c | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c $< -o $@
@@ -13,6 +15,7 @@ build:
 	mkdir -p $@
 
 build/main.o: src/process.h src/protocol.h src/scheduler.h src/session.h src/workspace.h
+build/workspace.o: CPPFLAGS += $(BLAKE3_CFLAGS)
 build/workspace.o: src/workspace.h
 build/process.o: src/process.h
 build/compiler.o: src/compiler.h src/process.h src/session.h

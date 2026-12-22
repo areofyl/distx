@@ -4,6 +4,7 @@
 
 #include "workspace.h"
 
+#include <blake3.h>
 #include <dirent.h>
 #include <errno.h>
 #include <limits.h>
@@ -30,26 +31,45 @@ static bool generated_file(const char *name) {
 }
 
 static int preview_file(const char *path, const char *relative, mode_t mode) {
-	/* Keep executable scripts, but skip compiled ELF programs without a suffix. */
-	if (mode & (S_IXUSR | S_IXGRP | S_IXOTH)) {
-		FILE *file = fopen(path, "rb");
-		if (!file) {
-			perror(path);
-			return 1;
-		}
-		char magic[4];
-		size_t n = fread(magic, 1, sizeof(magic), file);
-		if (ferror(file)) {
-			perror(path);
-			fclose(file);
-			return 1;
-		}
-		fclose(file);
-		if (n == sizeof(magic) && !memcmp(magic, "\177ELF", sizeof(magic)))
-			return 0;
+	FILE *file = fopen(path, "rb");
+	if (!file) {
+		perror(path);
+		return 1;
 	}
 
-	if (puts(relative) == EOF) {
+	unsigned char buffer[64 * 1024];
+	bool executable = mode & (S_IXUSR | S_IXGRP | S_IXOTH);
+	size_t n = fread(buffer, 1, executable ? 4 : sizeof(buffer), file);
+	/* Keep executable scripts, but skip compiled ELF programs without a suffix. */
+	if (executable && n == 4 && !memcmp(buffer, "\177ELF", 4)) {
+		fclose(file);
+		return 0;
+	}
+
+	blake3_hasher hasher;
+	blake3_hasher_init(&hasher);
+	while (n && !ferror(file)) {
+		blake3_hasher_update(&hasher, buffer, n);
+		n = fread(buffer, 1, sizeof(buffer), file);
+	}
+	if (ferror(file)) {
+		perror(path);
+		fclose(file);
+		return 1;
+	}
+	fclose(file);
+
+	unsigned char digest[BLAKE3_OUT_LEN];
+	blake3_hasher_finalize(&hasher, digest, sizeof(digest));
+	static const char hex[] = "0123456789abcdef";
+	char hash[2 * BLAKE3_OUT_LEN + 1];
+	for (size_t i = 0; i < sizeof(digest); i++) {
+		hash[2 * i] = hex[digest[i] >> 4];
+		hash[2 * i + 1] = hex[digest[i] & 15];
+	}
+	hash[sizeof(hash) - 1] = '\0';
+
+	if (printf("%s  %s\n", hash, relative) < 0) {
 		perror("stdout");
 		return 1;
 	}

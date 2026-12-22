@@ -39,7 +39,7 @@ int main(int argc, char *argv[]) {
 			"  disconnect Close the session after the current command\n"
 			"  exec       Run a worker command with piped or redirected stdin\n"
 			"  ping       Measure worker round trips in one session (default 1)\n"
-			"  sync       Preview workspace files locally without transferring anything\n"
+			"  sync       List BLAKE3 hashes and workspace paths locally without transferring files\n"
 			"  worker     Serve PING, EXEC, EXECV, EXECI and QUIT on stdin\n"
 			"\nOptions:\n"
 			"  --host <host>  Run via SSH or use localhost to run locally\n"
