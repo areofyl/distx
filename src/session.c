@@ -130,21 +130,29 @@ static int pass_channel(int client, int channel) {
 	return channel;
 }
 
-/* A workspace channel is reusable only after a complete response. */
-int borrow_workspace(char *host, int *client) {
+/* The local helper reads the caller's descriptors from this private socket.
+ * Only a missing session or an older broker may fall back to one-shot SSH. */
+int open_workspace(char *host, int manifest) {
 	struct sockaddr_un addr = {0};
 	if (!session_address(host, &addr, false))
 		return -1;
 	int fd = open_session(&addr);
 	if (fd < 0)
 		return -1;
-	int channel = write(fd, "S", 1) == 1 ? pass_channel(fd, -1) : -1;
-	if (channel < 0) {
+	signal(SIGPIPE, SIG_IGN);
+	char reply;
+	if (write(fd, "L", 1) != 1 || read(fd, &reply, 1) != 1 || reply != 'W') {
 		close(fd);
 		return -1;
 	}
-	*client = fd;
-	return channel;
+	int files[] = {STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO, manifest};
+	for (size_t i = 0; i < sizeof(files) / sizeof(*files); i++) {
+		if (pass_channel(fd, files[i]) < 0) {
+			close(fd);
+			return -2;
+		}
+	}
+	return fd;
 }
 
 static void stop_workspace(int *channel, pid_t pid) {
@@ -187,11 +195,11 @@ static void serve_session(char *host, int listener, const char *path, int ready)
 				disconnect = client;
 				break;
 			}
-			if (op == 'S') {
+			if (op == 'L') {
 				if (workspace < 0)
 					helper = start_worker(host, &workspace, listener, client, true);
-				if (workspace >= 0 && (pass_channel(client, workspace) < 0 ||
-					read(client, &op, 1) != 1 || op != 'K'))
+				if (workspace >= 0 && (pass_channel(workspace, client) < 0 ||
+					read(workspace, &op, 1) != 1 || op != 'K'))
 					stop_workspace(&workspace, helper);
 			} else if (op == 'B' && pass_channel(client, channel) >= 0) {
 				/* An interrupted client may leave a partial reply. Retire that session. */

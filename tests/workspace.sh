@@ -41,7 +41,16 @@ test "$(wc -l < "$tmp/preview")" -eq 3
 test ! -e "$WORKER/.distx"
 
 if [ "${1:-}" = --connected ]; then
-	export TEST_DISTX="$distx"
+	# Count local interpreter launches separately from the SSH worker.
+	export TEST_DISTX="$distx" TEST_PYTHON="$(command -v python3)" TEST_TMP="$tmp"
+	cat > "$tmp/bin/python3" <<'EOF'
+#!/bin/sh
+if [ "$HOME" = "$TEST_TMP/client" ] && [ "$1" = -I ]; then
+	echo launch >> "$TEST_TMP/launches"
+fi
+exec "$TEST_PYTHON" "$@"
+EOF
+	chmod +x "$tmp/bin/python3"
 	"$distx" connect test-host >/dev/null
 	trap '"$distx" disconnect test-host >/dev/null; rm -rf "$tmp"' EXIT
 fi
@@ -61,6 +70,19 @@ if [ "${1:-}" = --connected ]; then
 	"$distx" ping test-host >/dev/null
 	remote --sync sh -c 'echo "$PPID"' > "$tmp/pid2"
 	cmp "$tmp/pid" "$tmp/pid2"
+	# Each caller supplies its own project, Git settings and argument boundaries.
+	(
+		mkdir "$tmp/second project"
+		cd "$tmp/second project"
+		git init -q
+		echo private > secret
+		echo secret > "$tmp/excludes"
+		export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.excludesFile GIT_CONFIG_VALUE_0="$tmp/excludes"
+		remote --sync sh -c 'test ! -e secret && test "$#" = 2 && test -z "$1" && test "$2" = "x y"' sh '' 'x y'
+	)
+	remote make > "$tmp/result"
+	test "$(cat "$tmp/result")" = first
+	test "$(wc -l < "$tmp/launches")" -eq 1
 	printf streaming | "$distx" run --host test-host --sync cat > "$tmp/input"
 	test "$(cat "$tmp/input")" = streaming
 fi
@@ -180,6 +202,32 @@ if command -v cargo >/dev/null && command -v rustc >/dev/null; then
 	mv target/debug/distx-example "$tmp/first"
 	remote cargo build --offline
 	cmp "$tmp/first" target/debug/distx-example
+fi
+
+if [ "${1:-}" = --connected ]; then
+	# Cancelling the CLI must prevent a late result replacing a local file.
+	printf original > build/cancelled
+	"$distx" run --host test-host --output build/cancelled sh -c '
+		touch "$HOME/started"
+		for i in 1 2 3 4 5 6 7 8 9 10; do
+			test -e "$HOME/release" && break
+			sleep 1
+		done
+		mkdir -p build && printf late > build/cancelled
+	' </dev/null 2>"$tmp/log" &
+	job=$!
+	for i in 1 2 3 4 5; do
+		test -e "$WORKER/started" && break
+		sleep 1
+	done
+	test -e "$WORKER/started"
+	kill "$job"
+	wait "$job" || :
+	touch "$WORKER/release"
+
+	remote --sync true
+	test "$(cat build/cancelled)" = original
+	grep -q 'persistent workspace worker' "$tmp/log"
 fi
 
 # Failed transfers must not launch a command or follow remote directory symlinks.

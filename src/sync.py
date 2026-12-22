@@ -1,8 +1,9 @@
 """Embedded by the Makefile. Only the receiver runs on the SSH host."""
-from contextlib import contextmanager, nullcontext
+from contextlib import nullcontext
 import hashlib
 import json
 import os
+from select import select
 import shlex
 from pathlib import Path
 import socket
@@ -444,7 +445,7 @@ def local_artifacts(candidates, output, cargo):
 			stamps[name] = (st.st_dev, st.st_ino, st.st_ctime_ns)
 	return known, stamps
 
-def receive_outputs(proc, output, verbose, stamps, persistent):
+def receive_outputs(proc, output, verbose, stamps, client):
 	# Stage beside the destination. A failed command or SSH connection must
 	# leave the last successful build untouched.
 	pending = {}
@@ -487,12 +488,15 @@ def receive_outputs(proc, output, verbose, stamps, persistent):
 				break
 			else:
 				sys.exit('distx: invalid build response')
-		if not persistent:
+		if client is None:
 			if proc.stdout.read(1):
 				sys.exit('distx: invalid build output')
 			status = proc.wait() or status
 		if status:
 			return status
+		# The forked helper may outlive a cancelled CLI. Discard its staged files.
+		if client is not None and select([client], [], [], 0)[0]:
+			sys.exit('distx: workspace client disconnected')
 		if output and not pending and output not in unchanged:
 			sys.exit('distx: missing build output')
 		for name in unchanged:
@@ -518,26 +522,8 @@ def receive_outputs(proc, output, verbose, stamps, persistent):
 def ssh_command(host):
 	return ['ssh', '-T', '--', host, 'python3 -I -c ' + shlex.quote(RECEIVER)]
 
-@contextmanager
-def connection(host, channel, client):
-	if channel < 0:
-		with subprocess.Popen(ssh_command(host), stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
-			yield proc
-		return
-	from types import SimpleNamespace
-	with socket.socket(fileno=channel) as sock, sock.makefile('rb') as reader, sock.makefile('wb') as writer:
-		yield SimpleNamespace(stdout=reader, stdin=writer)
-	# On exceptions leave the broker unacknowledged so it retires this connection.
-	os.write(client, b'K')
-
-def run():
-	if sys.argv[1] == '--serve':
-		ssh = ssh_command(sys.argv[2])
-		ssh[-1] += ' ' + hashlib.sha256(RECEIVER.encode()).hexdigest()
-		os.execvp('ssh', ssh)
-	os.chdir(sys.argv[2])
-	files, times = read_manifest(int(sys.argv[1]))
-	host, verbose, output, session, *command = sys.argv[3:]
+def workspace(manifest, host, verbose, output, command, worker=None, client=None):
+	files, times = read_manifest(manifest)
 	if not host:
 		for name, info in files.items():
 			print(info[0], name, sep='  ')
@@ -550,11 +536,12 @@ def run():
 		and not any(arg.startswith('--message-format') for arg in command))
 	key = hashlib.sha256(os.fsencode(socket.gethostname() + '\0' + os.getcwd())).hexdigest()
 	compress = os.environ.get('DISTX_COMPRESS') != '0'
-	channel, client = map(int, session.split(','))
-	with connection(host, channel, client) as proc:
-		if verbose == '1' and channel >= 0:
+	connection = nullcontext(worker) if worker else subprocess.Popen(
+		ssh_command(host), stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+	with connection as proc:
+		if verbose == '1' and worker is not None:
 			print('[distx] Transport: persistent workspace worker', file=sys.stderr)
-		version = hashlib.sha256(RECEIVER.encode()).hexdigest() if channel >= 0 else ''
+		version = hashlib.sha256(RECEIVER.encode()).hexdigest() if worker is not None else ''
 		header = [key, files, command, output, cargo, compress, version]
 		proc.stdin.write(json.dumps(header).encode() + b'\n')
 		proc.stdin.flush()
@@ -571,7 +558,7 @@ def run():
 		for name in needed:
 			sent += send_file(proc.stdin, name, files[name][2], times[name], compress)
 		proc.stdin.write(b'!')
-		if channel >= 0:
+		if worker is not None:
 			if not os.isatty(0):
 				while True:
 					data = os.read(0, BLOCK)
@@ -592,13 +579,83 @@ def run():
 			if needed:
 				total = sum(files[name][2] for name in needed)
 				print(f'[distx] Uploaded {sent} bytes for {total} bytes', file=sys.stderr)
-		if channel >= 0:
-			return receive_outputs(proc, output, verbose == '1', stamps, True)
+		if worker is not None:
+			return receive_outputs(proc, output, verbose == '1', stamps, client)
 		# Forward stdin only after the receiver has consumed the workspace.
 		writer = os.dup(proc.stdin.fileno())
 		proc.stdin.close()
 		threading.Thread(target=forward_input, args=(writer,), daemon=True).start()
-		return receive_outputs(proc, output, verbose == '1', stamps, False)
+		return receive_outputs(proc, output, verbose == '1', stamps, None)
+
+def receive_fd(sock, allow_eof=False):
+	tag, fds, _, _ = socket.recv_fds(sock, 1, 1)
+	if allow_eof and not tag:
+		return None
+	if tag != b'W' or len(fds) != 1:
+		raise ValueError('missing workspace descriptor')
+	return fds[0]
+
+def local_request(client, host, worker):
+	client.sendall(b'W')
+	for target in range(3):
+		fd = receive_fd(client)
+		os.dup2(fd, target)
+		os.close(fd)
+	manifest = receive_fd(client)
+	with client.makefile('rb') as stream:
+		mask, verbose, size = stream.readline().split()
+		fields = read_exact(stream, int(size)).split(b'\0')
+	cwd, output, *fields = fields
+	end = fields.index(b'')
+	if len(fields) < end + 3 or fields[-1]:
+		raise ValueError('truncated workspace request')
+	os.chdir(cwd)
+	os.umask(int(mask))
+	os.environb.clear()
+	os.environb.update(entry.split(b'=', 1) for entry in fields[:end])
+	command = [os.fsdecode(arg) for arg in fields[end+1:-1]]
+	return workspace(manifest, host, verbose.decode(), os.fsdecode(output), command, worker, client)
+
+def serve(host):
+	ssh = ssh_command(host)
+	ssh[-1] += ' ' + hashlib.sha256(RECEIVER.encode()).hexdigest()
+	# Only the child touches the SSH streams. Fork after imports so requests
+	# share startup costs while cwd, stdio and environment stay private.
+	with socket.socket(fileno=0) as broker, subprocess.Popen(
+			ssh, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as worker:
+		while True:
+			# EOF or unsolicited output means the remote stream is no longer usable.
+			readable, _, _ = select([broker, worker.stdout], [], [])
+			if worker.stdout in readable:
+				break
+			fd = receive_fd(broker, allow_eof=True)
+			if fd is None:
+				break
+			with socket.socket(fileno=fd) as client:
+				pid = os.fork()
+				if pid == 0:
+					try:
+						status = local_request(client, host, worker)
+						client.sendall(bytes([status]))
+						os._exit(0)
+					except BaseException as error:
+						# Never unwind the parent's Popen context in the child.
+						try:
+							print(f'distx: workspace helper: {error}', file=sys.stderr, flush=True)
+						finally:
+							os._exit(1)
+			if os.waitpid(pid, 0)[1]:
+				# A partial response cannot be used for another build.
+				return 1
+			broker.sendall(b'K')
+	return 0
+
+def run():
+	if sys.argv[1] == '--serve':
+		return serve(sys.argv[2])
+	os.chdir(sys.argv[2])
+	host, verbose, output, *command = sys.argv[3:]
+	return workspace(int(sys.argv[1]), host, verbose, output, command)
 
 try:
 	sys.exit(run())

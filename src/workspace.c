@@ -144,6 +144,45 @@ _Noreturn void exec_workspace_worker(char *host) {
 	_exit(127);
 }
 
+/* Keep local invocation data off the SSH connection. NUL separators preserve
+ * empty arguments, whitespace and newlines. Keep the socket open until done. */
+static int connected_workspace(int fd, char *args[], bool verbose, char *output) {
+	extern char **environ;
+	char cwd[PATH_MAX];
+	FILE *request = fdopen(fd, "w");
+	if (!request || !getcwd(cwd, sizeof(cwd))) {
+		perror("workspace request");
+		if (request)
+			fclose(request);
+		else
+			close(fd);
+		return 1;
+	}
+	mode_t mask = umask(0);
+	umask(mask);
+	if (!output)
+		output = "";
+	size_t size = strlen(cwd) + strlen(output) + 3;
+	for (char **entry = environ; *entry; entry++)
+		size += strlen(*entry) + 1;
+	for (char **arg = args; *arg; arg++)
+		size += strlen(*arg) + 1;
+	fprintf(request, "%u %d %zu\n%s%c%s%c", (unsigned)mask, verbose, size, cwd, 0, output, 0);
+	for (char **entry = environ; *entry; entry++)
+		fprintf(request, "%s%c", *entry, 0);
+	fputc(0, request);
+	for (; *args; args++)
+		fprintf(request, "%s%c", *args, 0);
+
+	unsigned char status;
+	if (ferror(request) || fflush(request) || read(fd, &status, 1) != 1) {
+		fprintf(stderr, "distx: local workspace helper failed\n");
+		status = 1;
+	}
+	fclose(request);
+	return status;
+}
+
 static int process_workspace(const char *directory, char *host, char *args[], bool verbose, char *output) {
 	char path[PATH_MAX];
 	size_t length = strlen(directory);
@@ -166,24 +205,35 @@ static int process_workspace(const char *directory, char *host, char *args[], bo
 		goto done;
 	}
 
+	/* Pipes and sockets can be unbounded. Keep their streaming SSH path. */
+	struct stat input;
+	bool streaming = fstat(STDIN_FILENO, &input) < 0 ||
+		S_ISFIFO(input.st_mode) || S_ISSOCK(input.st_mode);
+	if (host && !streaming) {
+		double start = now_ms();
+		int session = open_workspace(host, fileno(manifest));
+		if (session != -1) {
+			if (session < 0)
+				perror("workspace descriptors");
+			else
+				status = connected_workspace(session, args, verbose, output);
+			if (profiling())
+				report_time("Workspace helper", start);
+			goto done;
+		}
+	}
+
 	/* Leave the command's stdin intact and pass the manifest on a separate fd. */
 	int fd = dup(fileno(manifest));
 	if (fd < 0) {
 		perror("workspace manifest");
 		goto done;
 	}
-	int client = -1;
-	/* Pipes and sockets can be unbounded. Keep their streaming SSH path. */
-	struct stat input;
-	bool streaming = fstat(STDIN_FILENO, &input) < 0 ||
-		S_ISFIFO(input.st_mode) || S_ISSOCK(input.st_mode);
-	int channel = host && !streaming ? borrow_workspace(host, &client) : -1;
-	char number[32], session[64];
-	snprintf(session, sizeof(session), "%d,%d", channel, client);
+	char number[32];
 	snprintf(number, sizeof(number), "%d", fd);
 	char *prefix[] = {
 		"python3", "-I", "-c", sync_helper, number, (char *)directory,
-		host ? host : "", verbose ? "1" : "0", output ? output : "", session
+		host ? host : "", verbose ? "1" : "0", output ? output : ""
 	};
 	size_t count = 0, start = sizeof(prefix) / sizeof(*prefix);
 	while (args && args[count])
@@ -197,10 +247,6 @@ static int process_workspace(const char *directory, char *host, char *args[], bo
 		free(command);
 	} else {
 		perror("workspace command");
-	}
-	if (channel >= 0) {
-		close(channel);
-		close(client);
 	}
 	close(fd);
 done:
