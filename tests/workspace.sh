@@ -120,6 +120,26 @@ ln 'build/my file' "$tmp/original"
 remote --output 'build/my file' true
 grep -q 'download skipped' "$tmp/log"
 test 'build/my file' -ef "$tmp/original"
+if [ "${1:-}" = --connected ]; then
+	grep -q 'Sync and build sent in one request' "$tmp/log"
+	# A missing local copy still allows one request. Empty stdin must result
+	# in EOF for the command without consuming the next request.
+	remote --output build/check sh -c 'cat > build/check'
+	grep -q 'Sync and build sent in one request' "$tmp/log"
+	test ! -s build/check
+	printf update > extra
+	remote --output build/check cp extra build/check
+	grep -q '1 sent,' "$tmp/log"
+	if grep -q 'sent in one request' "$tmp/log"; then exit 1; fi
+	cmp extra build/check
+	mv extra "$tmp/removed"
+	remote --output build/check sh -c 'test ! -e extra && echo rebuilt > build/check'
+	grep -q '1 removed' "$tmp/log"
+	grep -q 'Sync and build sent in one request' "$tmp/log"
+	test "$(cat build/check)" = rebuilt
+else
+	if grep -q 'sent in one request' "$tmp/log"; then exit 1; fi
+fi
 # A file of the right size with different contents must be repaired.
 printf 'X' | dd of='build/my file' bs=1 count=1 conv=notrunc 2>/dev/null
 remote --output 'build/my file' true

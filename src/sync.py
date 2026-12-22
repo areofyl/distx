@@ -192,7 +192,7 @@ def request(line, stack):
 			return None
 		return [st.st_ino, st.st_size, st.st_ctime_ns, st.st_mtime_ns, st.st_mode]
 
-	key, files, command, output, cargo, compress, version = json.loads(line)
+	key, files, command, output, cargo, compress, version, local_outputs = json.loads(line)
 	if persistent and version != sys.argv[1]:
 		sys.exit('distx: workspace worker changed. Disconnect and reconnect to update it.')
 	if len(key) != 64 or any(c not in '0123456789abcdef' for c in key):
@@ -220,7 +220,11 @@ def request(line, stack):
 	if cargo and cargo_paths.exists():
 		candidates = json.loads(cargo_paths.read_bytes())
 	print(json.dumps([needed, len(removed), candidates]), flush=True)
-	local_outputs = json.loads(source.readline())
+	# An inline output map (even an empty one) also promises empty stdin.
+	# With no uploads the worker can start without another client message.
+	inline = local_outputs is not None
+	if not inline:
+		local_outputs = json.loads(source.readline())
 
 	# Receive all changes before touching the previous build tree.
 	with tempfile.TemporaryDirectory(dir=project) as staging:
@@ -229,7 +233,7 @@ def request(line, stack):
 			with open(Path(staging) / str(index), 'wb') as tmp:
 				receive_blocks(source, tmp, remaining)
 				os.fchmod(tmp.fileno(), 0o700 if executable else 0o600)
-		if source.read(1) != b'!':
+		if (needed or not inline) and source.read(1) != b'!':
 			sys.exit("distx: incomplete workspace transfer")
 
 		# Only remove paths owned by the previous manifest. Keep build outputs.
@@ -255,8 +259,8 @@ def request(line, stack):
 			saved.write_text(json.dumps(current))
 			os.replace(saved, manifest)
 	print('READY', flush=True)
-	command_input = None
-	if persistent:
+	command_input = subprocess.DEVNULL if inline else None
+	if persistent and not inline:
 		# Spool redirected input so a command cannot consume the next request.
 		command_input = stack.enter_context(tempfile.TemporaryFile())
 		while True:
@@ -542,7 +546,13 @@ def workspace(manifest, host, verbose, output, command, worker=None, client=None
 		if verbose == '1' and worker is not None:
 			print('[distx] Transport: persistent workspace worker', file=sys.stderr)
 		version = hashlib.sha256(RECEIVER.encode()).hexdigest() if worker is not None else ''
-		header = [key, files, command, output, cargo, compress, version]
+		# Only skip the follow-up when we already know the output path and
+		# the command has no input. Redirected files keep their normal framing.
+		inline = None
+		if worker is not None and output and (os.isatty(0) or os.path.samestat(
+				os.fstat(0), os.stat(os.devnull))):
+			inline, stamps = local_artifacts([output], output, cargo)
+		header = [key, files, command, output, cargo, compress, version, inline]
 		proc.stdin.write(json.dumps(header).encode() + b'\n')
 		proc.stdin.flush()
 		reply = proc.stdout.readline()
@@ -552,13 +562,15 @@ def workspace(manifest, host, verbose, output, command, worker=None, client=None
 		if response[0] == 'error':
 			sys.exit(response[1])
 		needed, removed, candidates = response
-		known, stamps = local_artifacts(candidates, output, cargo)
-		proc.stdin.write(json.dumps(known).encode() + b'\n')
+		if inline is None:
+			known, stamps = local_artifacts(candidates, output, cargo)
+			proc.stdin.write(json.dumps(known).encode() + b'\n')
 		sent = 0
 		for name in needed:
 			sent += send_file(proc.stdin, name, files[name][2], times[name], compress)
-		proc.stdin.write(b'!')
-		if worker is not None:
+		if needed or inline is None:
+			proc.stdin.write(b'!')
+		if worker is not None and inline is None:
 			if not os.isatty(0):
 				while True:
 					data = os.read(0, BLOCK)
@@ -576,6 +588,8 @@ def workspace(manifest, host, verbose, output, command, worker=None, client=None
 		if verbose == '1':
 			print(f'[distx] Sync: {len(needed)} sent, {len(files)-len(needed)} unchanged, '
 				f'{removed} removed', file=sys.stderr)
+			if inline is not None and not needed:
+				print('[distx] Sync and build sent in one request', file=sys.stderr)
 			if needed:
 				total = sum(files[name][2] for name in needed)
 				print(f'[distx] Uploaded {sent} bytes for {total} bytes', file=sys.stderr)
