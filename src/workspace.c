@@ -172,7 +172,7 @@ static bool hash_manifest(int fd, FILE *request) {
 
 /* Keep local invocation data off the SSH connection. NUL separators preserve
  * empty arguments, whitespace and newlines. Keep the socket open until done. */
-static int connected_workspace(int fd, char *args[], bool verbose, char *output) {
+static int connected_workspace(int fd, char *args[], const char *flags, char *output) {
 	extern char **environ;
 	char cwd[PATH_MAX];
 	FILE *request = fdopen(fd, "w");
@@ -193,7 +193,7 @@ static int connected_workspace(int fd, char *args[], bool verbose, char *output)
 		size += strlen(*entry) + 1;
 	for (char **arg = args; *arg; arg++)
 		size += strlen(*arg) + 1;
-	fprintf(request, "%u %d %zu\n%s%c%s%c", (unsigned)mask, verbose, size, cwd, 0, output, 0);
+	fprintf(request, "%u %s %zu\n%s%c%s%c", (unsigned)mask, flags, size, cwd, 0, output, 0);
 	for (char **entry = environ; *entry; entry++)
 		fprintf(request, "%s%c", *entry, 0);
 	fputc(0, request);
@@ -225,12 +225,19 @@ static int process_workspace(const char *directory, char *host, char *args[], bo
 		return 1;
 	}
 	int status = 1;
+	double scan = profiling() ? now_ms() : 0;
 	if (scan_directory(path, 0, manifest))
 		goto done;
+	if (profiling())
+		report_time("Local workspace scan", scan);
 	if (fseek(manifest, 0, SEEK_SET)) {
 		perror("workspace manifest");
 		goto done;
 	}
+
+	/* Both Python entry points use the same verbose and profile bits. */
+	char flags[12];
+	snprintf(flags, sizeof(flags), "%d", (verbose ? 1 : 0) | (profiling() ? 2 : 0));
 
 	/* Pipes and sockets can be unbounded. Keep their streaming SSH path. */
 	struct stat input;
@@ -243,7 +250,7 @@ static int process_workspace(const char *directory, char *host, char *args[], bo
 			if (session < 0)
 				perror("workspace descriptors");
 			else
-				status = connected_workspace(session, args, verbose, output);
+				status = connected_workspace(session, args, flags, output);
 			if (profiling())
 				report_time("Workspace helper", start);
 			goto done;
@@ -260,7 +267,7 @@ static int process_workspace(const char *directory, char *host, char *args[], bo
 	snprintf(number, sizeof(number), "%d", fd);
 	char *prefix[] = {
 		"python3", "-I", "-c", sync_helper, number, (char *)directory,
-		host ? host : "", verbose ? "1" : "0", output ? output : ""
+		host ? host : "", flags, output ? output : ""
 	};
 	size_t count = 0, start = sizeof(prefix) / sizeof(*prefix);
 	while (args && args[count])

@@ -17,11 +17,30 @@ TRANSFER = r'''
 import hashlib
 import re
 import struct
+from time import perf_counter
 import zlib
 
 SIZE = struct.Struct('!i')
 BLOCK = 65536
 CACHE_SLOTS = 8
+
+# Only wrap the artifact stream when profiling. A pipe can block while the
+# other end works, so count its I/O separately from chunk processing.
+class TimedStream:
+	def __init__(self, stream):
+		self.stream = stream
+		self.elapsed = 0
+
+	def read(self, size):
+		start = perf_counter()
+		data = self.stream.read(size)
+		self.elapsed += perf_counter() - start
+		return data
+
+	def write(self, data):
+		start = perf_counter()
+		self.stream.write(data)
+		self.elapsed += perf_counter() - start
 
 def read_exact(stream, size):
 	data = stream.read(size)
@@ -65,7 +84,11 @@ def fixed_blocks(stream, size):
 
 # With a local basis, send a decoded length before each literal. A negative
 # length followed by a byte offset copies a chunk from the previous file.
-def send_blocks(src, dest, size, compress, local=None, verify=False):
+def send_blocks(src, dest, size, compress, local=None, verify=False, timings=None):
+	if timings is not None:
+		dest = TimedStream(dest)
+		compression = 0
+		start = perf_counter()
 	indices = {sig: pos for pos, sig in local[3]} if local else {}
 	digest = hashlib.sha256() if verify else None
 	sent = 0
@@ -82,7 +105,13 @@ def send_blocks(src, dest, size, compress, local=None, verify=False):
 				continue
 			dest.write(SIZE.pack(len(data)))
 			sent += SIZE.size
-		payload = zlib.compress(data, 1) if compress and len(data) >= 128 else data
+		payload = data
+		if compress and len(data) >= 128:
+			if timings is not None:
+				begin = perf_counter()
+			payload = zlib.compress(data, 1)
+			if timings is not None:
+				compression += perf_counter() - begin
 		if len(payload) >= len(data):
 			payload = data
 		dest.write(SIZE.pack(len(payload)))
@@ -91,6 +120,9 @@ def send_blocks(src, dest, size, compress, local=None, verify=False):
 	if digest:
 		dest.write(digest.digest())
 		sent += digest.digest_size
+	if timings is not None:
+		timings['chunks'] += perf_counter() - start - dest.elapsed - compression
+		timings['compression'] += compression
 	return sent
 
 def receive_blocks(src, dest, size, basis=None, verify=False):
@@ -212,7 +244,8 @@ def request(line, stack):
 			return None
 		return [st.st_ino, st.st_size, st.st_ctime_ns, st.st_mtime_ns, st.st_mode]
 
-	key, files, command, output, cargo, compress, version, local_outputs = json.loads(line)
+	key, files, command, output, cargo, compress, version, local_outputs, profile = json.loads(line)
+	timings = dict(check=0, chunks=0, compression=0) if profile else None
 	if persistent and version != sys.argv[1]:
 		sys.exit('distx: workspace worker changed. Disconnect and reconnect to update it.')
 	if len(key) != 64 or any(c not in '0123456789abcdef' for c in key):
@@ -342,6 +375,8 @@ def request(line, stack):
 		artifacts = {output} if output else set()
 		if cargo:
 			command.insert(2, '--message-format=json-render-diagnostics')
+		if profile:
+			start = perf_counter()
 		with subprocess.Popen(command, cwd=root, stdin=command_input, stdout=subprocess.PIPE,
 				stderr=subprocess.PIPE) as child, selectors.DefaultSelector() as streams:
 			streams.register(child.stdout, selectors.EVENT_READ, 'stdout')
@@ -362,6 +397,8 @@ def request(line, stack):
 			if partial:
 				cargo_line(partial, artifacts)
 			status = child.wait()
+			if profile:
+				print(json.dumps(['command', perf_counter() - start]), flush=True)
 			if status:
 				return status if status > 0 else 128 - status
 
@@ -380,12 +417,17 @@ def request(line, stack):
 				executable = bool(info[4] & 0o111)
 				local = local_outputs.get(name)
 				if local and local[:2] == [size, executable]:
-					if fingerprint(f) == local[2] and stamp(path) == info:
+					if profile:
+						start = perf_counter()
+					same = fingerprint(f) == local[2] and stamp(path) == info
+					if profile:
+						timings['check'] += perf_counter() - start
+					if same:
 						print(json.dumps(['unchanged', name]), flush=True)
 						continue
 					f.seek(0)
 				print(json.dumps(['file', name, size, executable]), flush=True)
-				send_blocks(f, sys.stdout.buffer, size, compress, local, verify=True)
+				send_blocks(f, sys.stdout.buffer, size, compress, local, verify=True, timings=timings)
 			if stamp(path) != info:
 				sys.exit('distx: output changed during transfer: ' + name)
 		return 0
@@ -395,7 +437,7 @@ def request(line, stack):
 	except OSError as e:
 		relay((f'distx: {e}\n').encode(), 'stderr')
 		status = 127 if isinstance(e, FileNotFoundError) else 126
-	print(json.dumps(['done', status, cache_update]), flush=True)
+	print(json.dumps(['done', status, cache_update, timings]), flush=True)
 
 manifest_cache = None
 signature_cache = {}
@@ -566,12 +608,18 @@ def local_artifacts(candidates, output, cargo, cache, verbose):
 			known[name] = [st.st_size, bool(st.st_mode & 0o111), digest, signatures]
 	return known, stamps
 
-def receive_outputs(proc, output, verbose, stamps, client, cache=None):
+def report_time(label, seconds):
+	print(f'[distx] {label}: {seconds * 1000:.2f} ms', file=sys.stderr)
+
+def receive_outputs(proc, output, verbose, stamps, client, cache, profile):
 	# Stage beside the destination. A failed command or SSH connection must
 	# leave the last successful build untouched.
 	pending = {}
 	unchanged = set()
 	stats = {}
+	output_start = None
+	reconstruction = 0
+	source = TimedStream(proc.stdout) if profile else proc.stdout
 	try:
 		while True:
 			line = proc.stdout.readline()
@@ -580,6 +628,9 @@ def receive_outputs(proc, output, verbose, stamps, client, cache=None):
 			kind, *args = json.loads(line)
 			if kind == 'error':
 				sys.exit(args[0])
+			elif kind == 'command' and profile:
+				output_start = perf_counter()
+				report_time('Remote command', args[0])
 			elif kind in ('stdout', 'stderr'):
 				stream = sys.stdout if kind == 'stdout' else sys.stderr
 				copy_record(proc.stdout, stream.buffer, *args)
@@ -589,6 +640,8 @@ def receive_outputs(proc, output, verbose, stamps, client, cache=None):
 					sys.exit('distx: unexpected unchanged output')
 				unchanged.add(name)
 			elif kind == 'file':
+				if profile:
+					start = perf_counter()
 				name, size, executable = args
 				path = output_path(name)
 				expected = name == output if output else path.parts[0] == 'target'
@@ -601,11 +654,22 @@ def receive_outputs(proc, output, verbose, stamps, client, cache=None):
 					if name in stamps:
 						basis = os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), 'rb')
 					with basis as old:
-						received, reused = receive_blocks(proc.stdout, tmp, size, old, verify=True)
+						received, reused = receive_blocks(source, tmp, size, old, verify=True)
 					stats[path] = (received, size, reused)
 					os.fchmod(tmp.fileno(), 0o700 if executable else 0o600)
+				if profile:
+					reconstruction += perf_counter() - start
 			elif kind == 'done':
-				status, digests = args
+				status, digests, timings = args
+				if output_start is not None and (pending or unchanged):
+					# Worker and client timings overlap during a streamed download.
+					report_time('Output retrieval (wall)', perf_counter() - output_start)
+					report_time('  Worker output check', timings['check'])
+					if pending:
+						report_time('  Worker chunking and matching', timings['chunks'])
+						report_time('  Worker compression', timings['compression'])
+						report_time('  Client output read (includes worker wait)', source.elapsed)
+						report_time('  Local reconstruction and verification', reconstruction - source.elapsed)
 				if cache and digests is not None:
 					cache.update_remote(digests)
 				break
@@ -645,7 +709,11 @@ def receive_outputs(proc, output, verbose, stamps, client, cache=None):
 def ssh_command(host):
 	return ['ssh', '-T', '--', host, 'python3 -I -c ' + shlex.quote(RECEIVER)]
 
-def workspace(manifest, host, verbose, output, command, worker=None, client=None, cache=None):
+def workspace(manifest, host, flags, output, command, worker=None, client=None, cache=None):
+	verbose = bool(flags & 1)
+	profile = bool(flags & 2)
+	if profile:
+		start = perf_counter()
 	files, times = read_manifest(manifest)
 	if not host:
 		for name, info in files.items():
@@ -662,7 +730,7 @@ def workspace(manifest, host, verbose, output, command, worker=None, client=None
 	connection = nullcontext(worker) if worker else subprocess.Popen(
 		ssh_command(host), stdin=subprocess.PIPE, stdout=subprocess.PIPE)
 	with connection as proc:
-		if verbose == '1' and worker is not None:
+		if verbose and worker is not None:
 			print('[distx] Transport: persistent workspace worker', file=sys.stderr)
 		version = hashlib.sha256(RECEIVER.encode()).hexdigest() if worker is not None else ''
 		# Only skip the follow-up when we already know the output path and
@@ -670,7 +738,7 @@ def workspace(manifest, host, verbose, output, command, worker=None, client=None
 		inline = None
 		if worker is not None and output and (os.isatty(0) or os.path.samestat(
 				os.fstat(0), os.stat(os.devnull))):
-			inline, stamps = local_artifacts([output], output, cargo, cache, verbose == '1')
+			inline, stamps = local_artifacts([output], output, cargo, cache, verbose)
 		update = files
 		if worker is not None:
 			# Exclude mtimes and sort paths so only build inputs affect the digest.
@@ -681,7 +749,7 @@ def workspace(manifest, host, verbose, output, command, worker=None, client=None
 				sys.exit('distx: missing manifest digest')
 			snapshot = bytes.fromhex(key) + digest
 			update = cache.manifest_update(snapshot, files, payload)
-		header = [key, update, command, output, cargo, compress, version, inline]
+		header = [key, update, command, output, cargo, compress, version, inline, profile]
 		proc.stdin.write(json.dumps(header).encode() + b'\n')
 		if worker is not None:
 			proc.stdin.write(digest)
@@ -700,7 +768,7 @@ def workspace(manifest, host, verbose, output, command, worker=None, client=None
 			sys.exit(response[1])
 		needed, removed, candidates = response
 		if inline is None:
-			known, stamps = local_artifacts(candidates, output, cargo, cache, verbose == '1')
+			known, stamps = local_artifacts(candidates, output, cargo, cache, verbose)
 			proc.stdin.write(json.dumps(known).encode() + b'\n')
 		sent = 0
 		for name in needed:
@@ -724,7 +792,9 @@ def workspace(manifest, host, verbose, output, command, worker=None, client=None
 			sys.exit('distx: workspace synchronization failed')
 		if worker is not None and update is not None:
 			cache.remember_manifest(snapshot, payload)
-		if verbose == '1':
+		if profile:
+			report_time('Workspace sync', perf_counter() - start)
+		if verbose:
 			if update is None:
 				print('[distx] Reused workspace manifest (32-byte digest)', file=sys.stderr)
 			elif isinstance(update, list):
@@ -737,13 +807,12 @@ def workspace(manifest, host, verbose, output, command, worker=None, client=None
 			if needed:
 				total = sum(files[name][2] for name in needed)
 				print(f'[distx] Uploaded {sent} bytes for {total} bytes', file=sys.stderr)
-		if worker is not None:
-			return receive_outputs(proc, output, verbose == '1', stamps, client, cache)
-		# Forward stdin only after the receiver has consumed the workspace.
-		writer = os.dup(proc.stdin.fileno())
-		proc.stdin.close()
-		threading.Thread(target=forward_input, args=(writer,), daemon=True).start()
-		return receive_outputs(proc, output, verbose == '1', stamps, None)
+		if worker is None:
+			# Forward stdin only after the receiver has consumed the workspace.
+			writer = os.dup(proc.stdin.fileno())
+			proc.stdin.close()
+			threading.Thread(target=forward_input, args=(writer,), daemon=True).start()
+		return receive_outputs(proc, output, verbose, stamps, client, cache, profile)
 
 def receive_fd(sock, allow_eof=False):
 	tag, fds, _, _ = socket.recv_fds(sock, 1, 1)
@@ -761,7 +830,7 @@ def local_request(client, host, worker, cache):
 		os.close(fd)
 	manifest = receive_fd(client)
 	with client.makefile('rb') as stream:
-		mask, verbose, size = stream.readline().split()
+		mask, flags, size = stream.readline().split()
 		fields = read_exact(stream, int(size)).split(b'\0')
 	cwd, output, *fields = fields
 	end = fields.index(b'')
@@ -772,7 +841,7 @@ def local_request(client, host, worker, cache):
 	os.environb.clear()
 	os.environb.update(entry.split(b'=', 1) for entry in fields[:end])
 	command = [os.fsdecode(arg) for arg in fields[end+1:-1]]
-	return workspace(manifest, host, verbose.decode(), os.fsdecode(output), command, worker, client, cache)
+	return workspace(manifest, host, int(flags), os.fsdecode(output), command, worker, client, cache)
 
 def serve(host):
 	cache = ArtifactCache()
@@ -813,8 +882,8 @@ def run():
 	if sys.argv[1] == '--serve':
 		return serve(sys.argv[2])
 	os.chdir(sys.argv[2])
-	host, verbose, output, *command = sys.argv[3:]
-	return workspace(int(sys.argv[1]), host, verbose, output, command)
+	host, flags, output, *command = sys.argv[3:]
+	return workspace(int(sys.argv[1]), host, int(flags), output, command)
 
 try:
 	sys.exit(run())

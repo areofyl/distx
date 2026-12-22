@@ -47,7 +47,7 @@ int main(int argc, char *argv[]) {
 			"  --no-sync      Run remotely without synchronizing the workspace\n"
 			"  --output <path>  Sync and return one workspace-relative file after success\n"
 			"  --verbose      Print the selected host to stderr\n"
-			"  --profile      Print timings to stderr (worker detail uses Perl Time::HiRes)\n"
+			"  --profile      Print stage timings to stderr, including workspace transfers\n"
 			"  --help         Show help\n"
 			"  --version      Show version\n"
 			"\nRemote workspaces (Python 3 on both machines):\n"

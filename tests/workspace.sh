@@ -226,6 +226,27 @@ if remote --output local-link/outside true; then exit 1; fi
 test ! -e "$tmp/outside"
 if remote --no-sync --output file true; then exit 1; fi
 
+# Profiling is per invocation. Keep timings out of command stdout and files.
+"$distx" run --profile --host test-host --output build/profile sh -c \
+	'printf result; cat > build/profile' < "$distx" > "$tmp/result" 2>"$tmp/log"
+test "$(cat "$tmp/result")" = result
+cmp "$distx" build/profile
+for stage in 'Local workspace scan' 'Workspace sync' 'Remote command' \
+	'Output retrieval (wall)' 'Worker chunking and matching' 'Worker compression' \
+	'Client output read' 'Local reconstruction and verification'; do
+	grep -Fq "$stage" "$tmp/log"
+done
+remote --profile --output build/profile true
+grep -q 'Worker output check' "$tmp/log"
+grep -q 'download skipped' "$tmp/log"
+if grep -q 'Client output read' "$tmp/log"; then exit 1; fi
+status=0
+remote --profile --sync sh -c 'exit 39' || status=$?
+test "$status" -eq 39
+grep -q 'Remote command:' "$tmp/log"
+remote --sync true
+if grep -q 'Remote command:' "$tmp/log"; then exit 1; fi
+
 # Compress repetitive blocks and pass incompressible bytes through verbatim.
 dd if=/dev/zero of=payload bs=65536 count=2 2>/dev/null
 printf 'tail' >> payload
@@ -247,7 +268,8 @@ python3 -c 'import sys; sys.stdout.buffer.write(b"A"*16384 + b"B"*16384 + b"C"*1
 remote --output build/delta cp payload build/delta
 remote --output build/delta true
 python3 -c 'import sys; sys.stdout.buffer.write(b"B"*16384 + b"A"*16384 + b"B"*16384 + b"tail")' > payload
-DISTX_COMPRESS=0 remote --output build/delta cp payload build/delta
+DISTX_COMPRESS=0 remote --profile --output build/delta cp payload build/delta
+grep -q 'Worker compression: 0.00 ms' "$tmp/log"
 grep -q '116 bytes transferred for 49156 bytes, 49152 reused locally' "$tmp/log"
 if [ "${1:-}" = --connected ]; then
 	grep -q 'Reused fingerprint for build/delta' "$tmp/log"
