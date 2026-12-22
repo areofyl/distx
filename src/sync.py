@@ -44,6 +44,11 @@ class TimedStream:
 		self.stream.write(data)
 		self.elapsed += perf_counter() - start
 
+	def flush(self):
+		start = perf_counter()
+		self.stream.flush()
+		self.elapsed += perf_counter() - start
+
 def read_exact(stream, size):
 	data = stream.read(size)
 	if len(data) != size:
@@ -133,7 +138,7 @@ def verified_basis(stream, local):
 # A negative decoded length copies a previous chunk. For a positive decoded
 # length, a negative payload length marks an offset and compressed patch.
 def send_blocks(src, dest, size, compress, local=None, verify=False, timings=None,
-		previous=None, patch_level=6):
+		previous=None, patch_level=6, flush_interval=0):
 	if timings is not None:
 		dest = TimedStream(dest)
 		compression = 0
@@ -141,8 +146,14 @@ def send_blocks(src, dest, size, compress, local=None, verify=False, timings=Non
 	indices = {sig: pos for pos, sig in local[3]} if local else {}
 	digest = hashlib.sha256() if verify else None
 	sent = pos = shift = 0
+	next_flush = flush_interval
 	blocks = chunks(src, size, artifact_block(local[0])) if local else fixed_blocks(src, size)
 	for data in blocks:
+		# Let SSH transmit complete records while we encode the next batch.
+		# Otherwise a small delta can sit in stdout until the final checksum.
+		if flush_interval and sent >= next_flush:
+			dest.flush()
+			next_flush = sent + flush_interval
 		if digest:
 			digest.update(data)
 		if local:
@@ -529,7 +540,7 @@ def request(line, stack):
 					f.seek(0)
 				print(json.dumps(['file', name, size, executable]), flush=True)
 				send_blocks(f, sys.stdout.buffer, size, compress, local, verify=True, timings=timings,
-					previous=previous.get(name))
+					previous=previous.get(name), flush_interval=8192)
 			if stamp(path) != info:
 				sys.exit('distx: output changed during transfer: ' + name)
 		return 0

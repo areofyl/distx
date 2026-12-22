@@ -49,9 +49,8 @@ printf '1 8 139 8,192\n2 4 91 8,192\n4 2 67 8,192\n8 1 55 8,192\n' | cmp - "$tmp
 BEFORE="$tmp/new file" AFTER="$tmp/new file" RUNS=1 python3 -B benchmark_delta.py > "$tmp/result"
 grep -Eq '^Delta transfer +0 bytes' "$tmp/result"
 
-# Sparse changes benefit from patches. Unrelated input must keep the smaller literal.
 python3 -B - <<'PY'
-from io import BytesIO
+from io import BufferedWriter, BytesIO
 from random import Random
 from tempfile import TemporaryFile
 import zlib
@@ -59,6 +58,22 @@ import zlib
 from benchmark_delta import replay
 from src import sync
 
+# A large stdout buffer must release compressed records before the worker
+# finishes encoding. The checksum and wire format must stay byte-identical.
+data = Random(2).randbytes(16384) * 16
+expected = BytesIO()
+size = sync.send_blocks(BytesIO(data), expected, len(data), True, verify=True)
+assert size < 131072
+for timings in (None, dict(chunks=0, compression=0)):
+	wire = BytesIO()
+	with BufferedWriter(wire, buffer_size=131072) as output:
+		sent = sync.send_blocks(BytesIO(data), output, len(data), True, verify=True,
+			timings=timings, flush_interval=8192)
+		assert 0 < wire.tell() < sent == size
+		output.flush()
+		assert wire.getvalue() == expected.getvalue()
+
+# Sparse changes benefit from patches. Unrelated input must keep the smaller literal.
 rng = Random(1)
 old = rng.randbytes(32768)
 with TemporaryFile() as basis:
