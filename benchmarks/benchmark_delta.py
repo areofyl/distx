@@ -12,7 +12,7 @@ from time import perf_counter
 if not __package__:
 	sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from src import sync
+from src import transfer
 
 
 def replay(basis, target, executable, compress, patch_level=None):
@@ -20,7 +20,7 @@ def replay(basis, target, executable, compress, patch_level=None):
 	info = os.fstat(basis.fileno())
 	signatures = []
 	start = perf_counter()
-	digest = sync.fingerprint(basis, signatures, info.st_size)
+	digest = transfer.fingerprint(basis, signatures, info.st_size)
 	signed = perf_counter()
 
 	# Only a worker without cached signatures needs this JSON list.
@@ -31,14 +31,14 @@ def replay(basis, target, executable, compress, patch_level=None):
 	timings = dict(chunks=0, compression=0)
 	worker = perf_counter()
 	previous = None
-	if compress and patch_level is not None and 128 <= info.st_size <= sync.PATCH_BUDGET:
+	if compress and patch_level is not None and 128 <= info.st_size <= transfer.PATCH_BUDGET:
 		basis.seek(0)
-		previous = sync.verified_basis(basis, local)
+		previous = transfer.verified_basis(basis, local)
 	# Mirror the worker's unchanged-output shortcut before encoding a delta.
-	if local[:2] == [len(target), executable] and sync.fingerprint(source) == digest:
+	if local[:2] == [len(target), executable] and transfer.fingerprint(source) == digest:
 		return (0, len(target), *signature_stats), (signed - start, perf_counter() - worker, 0, 0, 0)
 	source.seek(0)
-	sent = sync.send_blocks(source, wire, len(target), compress, local, verify=True, timings=timings,
+	sent = transfer.send_blocks(source, wire, len(target), compress, local, verify=True, timings=timings,
 		previous=previous, patch_level=patch_level)
 	if wire.tell() != sent:
 		sys.exit('Incorrect sender byte count')
@@ -46,7 +46,7 @@ def replay(basis, target, executable, compress, patch_level=None):
 	encoded = perf_counter()
 
 	rebuilt = BytesIO()
-	received, reused, _ = sync.receive_blocks(wire, rebuilt, len(target), basis, verify=True)
+	received, reused, _ = transfer.receive_blocks(wire, rebuilt, len(target), basis, verify=True)
 	finished = perf_counter()
 	if received != sent or wire.read(1):
 		sys.exit('Transfer byte counts disagree')
@@ -73,7 +73,7 @@ def compare_sizes(basis, target, executable, compress, runs):
 		# Alternate order and scope the override to one offline replay. Signing,
 		# sending and receiving must agree on the cap for variable-length chunks.
 		for cap in (caps if i % 2 == 0 else reversed(caps)):
-			with patch.object(sync, 'artifact_block', lambda size: cap):
+			with patch.object(transfer, 'artifact_block', lambda size: cap):
 				results[cap].append(replay(basis, target, executable, compress))
 
 	print(f'Verified {runs} {"run" if runs == 1 else "runs"} per cap. Timings are medians in ms.')
@@ -93,7 +93,7 @@ def compare_patches(basis, target, executable, runs):
 		for level in (modes if i % 2 == 0 else reversed(modes)):
 			results[level].append(replay(basis, target, executable, True, level))
 
-	print(f'Patch modes use a verified worker copy up to {sync.PATCH_BUDGET:,} bytes.')
+	print(f'Patch modes use a verified worker copy up to {transfer.PATCH_BUDGET:,} bytes.')
 	print(f'Verified {runs} {"replay" if runs == 1 else "replays"} per mode. Timings are medians in ms.')
 	print('Mode          Delta bytes   Savings    Worker   Rebuild')
 	for level in modes:
@@ -128,7 +128,7 @@ def main():
 
 	target = after.read_bytes()
 	executable = bool(after.stat().st_mode & 0o111)
-	full = sync.send_blocks(BytesIO(target), BytesIO(), len(target), compress, verify=True)
+	full = transfer.send_blocks(BytesIO(target), BytesIO(), len(target), compress, verify=True)
 	print(f'{before} -> {after}')
 	compression = 'on' if compress else 'off'
 	with before.open('rb') as basis:

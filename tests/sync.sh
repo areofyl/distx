@@ -56,18 +56,18 @@ from tempfile import TemporaryFile
 import zlib
 
 from benchmarks.benchmark_delta import replay
-from src import sync
+from src import transfer
 
 # A large stdout buffer must release compressed records before the worker
 # finishes encoding. The checksum and wire format must stay byte-identical.
 data = Random(2).randbytes(16384) * 16
 expected = BytesIO()
-size = sync.send_blocks(BytesIO(data), expected, len(data), True, verify=True)
+size = transfer.send_blocks(BytesIO(data), expected, len(data), True, verify=True)
 assert size < 131072
 for timings in (None, dict(chunks=0, compression=0)):
 	wire = BytesIO()
 	with BufferedWriter(wire, buffer_size=131072) as output:
-		sent = sync.send_blocks(BytesIO(data), output, len(data), True, verify=True,
+		sent = transfer.send_blocks(BytesIO(data), output, len(data), True, verify=True,
 			timings=timings, flush_interval=8192)
 		assert 0 < wire.tell() < sent == size
 		output.flush()
@@ -87,7 +87,7 @@ with TemporaryFile() as basis:
 				assert patched < current
 
 # A stale worker copy must never be used for patches.
-assert sync.verified_basis(BytesIO(b'stale'), [5, False, '0' * 64]) is None
+assert transfer.verified_basis(BytesIO(b'stale'), [5, False, '0' * 64]) is None
 
 # Reject malformed patch records before accepting a reconstructed output.
 with TemporaryFile() as basis:
@@ -98,10 +98,10 @@ with TemporaryFile() as basis:
 		(0, bytes(129), 'invalid compressed block'),
 		(0, bytes(128), 'checksum mismatch'),
 	):
-		payload = sync.OFFSET.pack(offset) + zlib.compress(delta)
-		wire = sync.SIZE.pack(128) + sync.SIZE.pack(-len(payload)) + payload + bytes(32)
+		payload = transfer.OFFSET.pack(offset) + zlib.compress(delta)
+		wire = transfer.SIZE.pack(128) + transfer.SIZE.pack(-len(payload)) + payload + bytes(32)
 		try:
-			sync.receive_blocks(BytesIO(wire), BytesIO(), 128, basis, verify=True)
+			transfer.receive_blocks(BytesIO(wire), BytesIO(), 128, basis, verify=True)
 		except SystemExit as exc:
 			assert error in str(exc)
 		else:

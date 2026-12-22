@@ -1,0 +1,358 @@
+"""Synchronize the worker tree, run the command and return its artifacts."""
+from contextlib import ExitStack
+import fcntl
+import selectors
+import subprocess
+import json
+import os
+from pathlib import Path
+import stat
+import sys
+import tempfile
+from time import perf_counter
+import zlib
+
+from .transfer import BLOCK, CACHE_SLOTS, PATCH_BUDGET, SIZE, fingerprint, read_exact
+from .transfer import receive_blocks, send_blocks, verified_basis
+
+def private_dir(path):
+	path.mkdir(mode=0o700, exist_ok=True)
+	st = path.lstat()
+	if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o077:
+		sys.exit("distx: unsafe workspace directory " + str(path))
+	return path
+
+def remember_signatures(outputs):
+	# Resolve all references against the snapshot advertised by the last
+	# response before admitting new entries that could evict them.
+	previous = set(signature_cache)
+	for local in outputs.values():
+		if local[3] is None:
+			# A missing reference still permits a verified literal transfer.
+			local[3] = signature_cache.get(local[2], [])
+	for local in outputs.values():
+		digest, chunks = local[2:]
+		if chunks:
+			signature_cache.pop(digest, None)
+			signature_cache[digest] = chunks
+			if len(signature_cache) > CACHE_SLOTS:
+				del signature_cache[next(iter(signature_cache))]
+	if previous != signature_cache.keys():
+		return list(signature_cache)
+
+def request(line, stack):
+	global manifest_cache, last_result
+	def destination(name, create=False):
+		parts = name.split('/')
+		if any(part in ('', '.', '..') for part in parts):
+			sys.exit("distx: invalid workspace path")
+		parent = root
+		for part in parts[:-1]:
+			parent /= part
+			if create:
+				parent.mkdir(exist_ok=True)
+			if parent.is_symlink():
+				sys.exit("distx: symlink in workspace path " + name)
+		return parent / parts[-1]
+
+	def stamp(path, dir_fd=None):
+		try:
+			st = os.lstat(path, dir_fd=dir_fd)
+		except (FileNotFoundError, NotADirectoryError):
+			return None
+		if not stat.S_ISREG(st.st_mode):
+			return None
+		return [st.st_ino, st.st_size, st.st_ctime_ns, st.st_mtime_ns, st.st_mode]
+
+	def matches_result(name, expected, local):
+		path = destination(name)
+		info = stamp(path)
+		if not info or info != expected or local[:2] != [info[1], bool(info[4] & 0o111)]:
+			return False
+		with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), 'rb') as f:
+			return fingerprint(f) == local[2] and stamp(path) == info
+
+	key, files, command, output, cargo, compress, version, local_outputs, profile, reuse = json.loads(line)
+	timings = dict(snapshot=0, check=0, chunks=0, compression=0) if profile else None
+	if persistent and version != sys.argv[1]:
+		sys.exit('distx: workspace worker changed. Disconnect and reconnect to update it.')
+	if len(key) != 64 or any(c not in '0123456789abcdef' for c in key):
+		sys.exit("distx: invalid workspace key")
+	base = private_dir(Path.home() / '.distx')
+	project = private_dir(private_dir(base / 'workspaces') / key)
+	lock = os.open(project / 'lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+	fcntl.flock(lock, fcntl.LOCK_EX)
+	stack.callback(os.close, lock)
+	root = private_dir(project / 'tree')
+	manifest = project / 'manifest.json'
+	# A second session can replace this workspace while we are idle. Trust
+	# the last snapshot only while the on-disk manifest is still the same.
+	digest = read_exact(source, 32) if persistent else None
+	old = None
+	if persistent and not isinstance(files, dict):
+		# Null reuses the whole list. A delta names the exact snapshot it edits.
+		base_digest = digest if files is None else bytes.fromhex(files[0])
+		if manifest_cache is None or manifest_cache[:3] != (key, base_digest, stamp(manifest)):
+			print(json.dumps(['manifest']), flush=True)
+			files = json.loads(source.readline())
+		else:
+			previous, old = manifest_cache[3:]
+			if files is None:
+				files = previous
+			else:
+				_, changed, deleted = files
+				files = previous.copy()
+				for name in deleted:
+					del files[name]
+				files.update(changed)
+	if old is None:
+		old = json.loads(manifest.read_bytes()) if manifest.exists() else {}
+
+	# Compare both the saved content digest and the worker's current file identity.
+	if profile:
+		start = perf_counter()
+	needed = []
+	# The client walks directories in order. Pin just the current parent for
+	# this validation pass, then close it before any uploads or commands.
+	parent = None
+	with ExitStack() as directory:
+		for name, info in files.items():
+			record = old.get(name)
+			if not record or info != record[0]:
+				needed.append(name)
+				continue
+			folder, _, leaf = name.rpartition('/')
+			if name.startswith('/') or leaf in ('', '.', '..'):
+				sys.exit("distx: invalid workspace path")
+			if folder != parent:
+				directory.close()
+				parent = None
+				path = destination(name)
+				try:
+					fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+				except (FileNotFoundError, NotADirectoryError, PermissionError):
+					# A searchable directory need not be readable.
+					if stamp(path) != record[1]:
+						needed.append(name)
+					continue
+				directory.callback(os.close, fd)
+				parent = folder
+			if stamp(leaf, fd) != record[1]:
+				needed.append(name)
+	removed = old.keys() - files.keys()
+	if profile:
+		timings['validation'] = perf_counter() - start
+	# Cargo reports output paths after compilation. Hint with previous names so
+	# even interactive commands need no extra control messages on their stdin.
+	cargo_paths = project / 'cargo-outputs.json'
+	candidates = [output] if output else []
+	if cargo and cargo_paths.exists():
+		candidates = json.loads(cargo_paths.read_bytes())
+	print(json.dumps([needed, len(removed), candidates]), flush=True)
+	# An inline output map (even an empty one) also promises empty stdin.
+	# With no uploads the worker can start without another client message.
+	inline = local_outputs is not None
+	if not inline:
+		local_outputs = json.loads(source.readline())
+	cache_update = remember_signatures(local_outputs) if persistent else None
+
+	# Receive all changes before touching the previous build tree.
+	with tempfile.TemporaryDirectory(dir=project) as staging:
+		for index, name in enumerate(needed):
+			_, executable, remaining = files[name]
+			with open(Path(staging) / str(index), 'wb') as tmp:
+				receive_blocks(source, tmp, remaining)
+				os.fchmod(tmp.fileno(), 0o700 if executable else 0o600)
+		if (needed or not inline) and source.read(1) != b'!':
+			sys.exit("distx: incomplete workspace transfer")
+
+		# Only remove paths owned by the previous manifest. Keep build outputs.
+		for name in removed:
+			path = destination(name)
+			if stamp(path) is not None:
+				path.unlink()
+			for parent in path.parents:
+				if parent == root:
+					break
+				try:
+					parent.rmdir()
+				except OSError:
+					break
+
+		current = {name: old[name] for name in files if name in old}
+		for index, name in enumerate(needed):
+			path = destination(name, True)
+			os.replace(Path(staging) / str(index), path)
+			current[name] = [files[name], stamp(path)]
+		if needed or removed:
+			saved = Path(staging) / 'manifest'
+			saved.write_text(json.dumps(current))
+			os.replace(saved, manifest)
+	if persistent:
+		manifest_cache = (key, digest, stamp(manifest), files, current)
+	# Only the immediately preceding successful request can be reused. The
+	# caller promises that the command and synced files cover its inputs.
+	result_key = None
+	if reuse and persistent and inline and output:
+		result_key = (manifest_cache[:3], command, output)
+		local = local_outputs.get(output)
+		if (not needed and not removed and local and last_result and last_result[0] == result_key
+				and matches_result(output, last_result[1], local)):
+			print('READY', flush=True)
+			print(json.dumps(['reused', output]))
+			print(json.dumps(['done', 0, cache_update, timings]), flush=True)
+			return
+	# The build may truncate the old output in place. Keep verified bytes
+	# only for this request, with one shared limit across all Cargo outputs.
+	previous = {}
+	if compress and local_outputs:
+		if profile:
+			start = perf_counter()
+		remaining = PATCH_BUDGET
+		for name, local in local_outputs.items():
+			if not 128 <= local[0] <= remaining:
+				continue
+			try:
+				path = destination(name)
+				info = stamp(path)
+				if not info or info[1] != local[0]:
+					continue
+				fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+				with os.fdopen(fd, 'rb') as f:
+					data = verified_basis(f, local)
+			except OSError:
+				continue
+			if data is not None:
+				previous[name] = data
+				remaining -= len(data)
+		if profile:
+			timings['snapshot'] = perf_counter() - start
+	print('READY', flush=True)
+	command_input = subprocess.DEVNULL if inline else None
+	if persistent and not inline:
+		# Spool redirected input so a command cannot consume the next request.
+		command_input = stack.enter_context(tempfile.TemporaryFile())
+		while True:
+			n, = SIZE.unpack(read_exact(source, SIZE.size))
+			if not n:
+				break
+			if not 0 < n <= BLOCK:
+				sys.exit('distx: invalid input block')
+			command_input.write(read_exact(source, n))
+		command_input.seek(0)
+
+	# Commands returning artifacts use length-prefixed stdout and file records.
+	def relay(data, kind='stdout'):
+		print(json.dumps([kind, len(data)]), flush=True)
+		sys.stdout.buffer.write(data)
+		sys.stdout.buffer.flush()
+
+	def cargo_line(line, artifacts):
+		try:
+			record = json.loads(line)
+		except ValueError:
+			relay(line)
+			return
+		if record.get('reason') != 'compiler-artifact' or not record.get('executable'):
+			return
+		if not set(record['target']['kind']).intersection(('bin', 'example')):
+			return
+		name = os.path.relpath(record['executable'], root)
+		if name.startswith('target/'):
+			artifacts.add(name)
+		else:
+			relay(b'distx: skipping binary outside target/. Use --output for a custom path.\n', 'stderr')
+
+	result = None
+	def build():
+		nonlocal result
+		artifacts = {output} if output else set()
+		if cargo:
+			command.insert(2, '--message-format=json-render-diagnostics')
+		if profile:
+			start = perf_counter()
+		with subprocess.Popen(command, cwd=root, stdin=command_input, stdout=subprocess.PIPE,
+				stderr=subprocess.PIPE) as child, selectors.DefaultSelector() as streams:
+			streams.register(child.stdout, selectors.EVENT_READ, 'stdout')
+			streams.register(child.stderr, selectors.EVENT_READ, 'stderr')
+			partial = b''
+			while streams.get_map():
+				for key, _ in streams.select():
+					data = key.fileobj.read1(65536)
+					if not data:
+						streams.unregister(key.fileobj)
+					elif cargo and key.data == 'stdout':
+						lines = (partial + data).split(b'\n')
+						partial = lines.pop()
+						for row in lines:
+							cargo_line(row + b'\n', artifacts)
+					else:
+						relay(data, key.data)
+			if partial:
+				cargo_line(partial, artifacts)
+			status = child.wait()
+			if profile:
+				print(json.dumps(['command', perf_counter() - start]), flush=True)
+			if status:
+				return status if status > 0 else 128 - status
+
+		if cargo and sorted(artifacts) != candidates:
+			with tempfile.NamedTemporaryFile(dir=project, mode='w', delete=False) as tmp:
+				json.dump(sorted(artifacts), tmp)
+			os.replace(tmp.name, cargo_paths)
+
+		for name in sorted(artifacts):
+			path = destination(name)
+			info = stamp(path)
+			if not info:
+				sys.exit('distx: missing or unsafe output: ' + name)
+			if result_key is not None:
+				result = (result_key, info)
+			with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), 'rb') as f:
+				size = info[1]
+				executable = bool(info[4] & 0o111)
+				local = local_outputs.get(name)
+				if local and local[:2] == [size, executable]:
+					if profile:
+						start = perf_counter()
+					same = fingerprint(f) == local[2] and stamp(path) == info
+					if profile:
+						timings['check'] += perf_counter() - start
+					if same:
+						print(json.dumps(['unchanged', name]), flush=True)
+						continue
+					f.seek(0)
+				print(json.dumps(['file', name, size, executable]), flush=True)
+				send_blocks(f, sys.stdout.buffer, size, compress, local, verify=True, timings=timings,
+					previous=previous.get(name), flush_interval=8192)
+			if stamp(path) != info:
+				sys.exit('distx: output changed during transfer: ' + name)
+		return 0
+
+	try:
+		status = build()
+	except OSError as e:
+		relay((f'distx: {e}\n').encode(), 'stderr')
+		status = 127 if isinstance(e, FileNotFoundError) else 126
+	last_result = result if status == 0 else None
+	print(json.dumps(['done', status, cache_update, timings]), flush=True)
+
+def main():
+	global manifest_cache, last_result, signature_cache, source, persistent
+	manifest_cache = None
+	last_result = None
+	signature_cache = {}
+	source = sys.stdin.buffer
+	persistent = len(sys.argv) > 1
+	while True:
+		line = source.readline()
+		if not line:
+			break
+		try:
+			with ExitStack() as stack:
+				request(line, stack)
+		except (SystemExit, OSError, ValueError, zlib.error) as error:
+			print(json.dumps(['error', str(error)]), flush=True)
+			sys.exit(1)
+		if not persistent:
+			break

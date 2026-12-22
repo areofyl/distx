@@ -49,8 +49,8 @@ build/workspace.o: CPPFLAGS += $(BLAKE3_CFLAGS)
 build/workspace.o: src/workspace.h src/process.h src/session.h build/sync.inc
 
 # Embed the helper so a standalone distx binary can run it on both machines.
-build/sync.inc: src/sync.py | build
-	python3 -c 'import json, sys; print(json.dumps(sys.stdin.read()))' < $< > $@.tmp
+build/sync.inc: src/embed.py src/sync.py src/artifacts.py src/transfer.py src/receiver.py | build
+	python3 $< > $@.tmp
 	mv $@.tmp $@
 build/process.o: src/process.h
 build/compiler.o: src/compiler.h src/process.h src/session.h
