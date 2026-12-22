@@ -1,7 +1,7 @@
 CFLAGS ?= -Wall -Wextra
 
 OBJECTS = build/main.o build/process.o build/compiler.o build/scheduler.o \
-	build/protocol.o build/worker.o build/session.o
+	build/protocol.o build/worker.o build/session.o build/workspace.o
 
 distx: $(OBJECTS)
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $^ $(LDLIBS)
@@ -12,7 +12,8 @@ build/%.o: src/%.c | build
 build:
 	mkdir -p $@
 
-build/main.o: src/process.h src/protocol.h src/scheduler.h src/session.h
+build/main.o: src/process.h src/protocol.h src/scheduler.h src/session.h src/workspace.h
+build/workspace.o: src/workspace.h
 build/process.o: src/process.h
 build/compiler.o: src/compiler.h src/process.h src/session.h
 build/scheduler.o: src/scheduler.h src/compiler.h src/process.h
@@ -22,8 +23,11 @@ build/session.o: src/session.h src/process.h src/protocol.h
 TEST_CC = ./distx run --verbose cc
 TEST_OBJECTS = $(addprefix .distx-test/,$(addsuffix .o,main 1 2 3 4 5 6 7 8 9 10 11))
 
-.PHONY: test $(TEST_OBJECTS) clean
-test: $(TEST_OBJECTS)
+.PHONY: test test-sync $(TEST_OBJECTS) clean
+test-sync: distx
+	sh tests/sync.sh
+
+test: $(TEST_OBJECTS) | test-sync
 	$(TEST_CC) $(LDFLAGS) -o .distx-test/check $^ $(LDLIBS)
 	./.distx-test/check
 

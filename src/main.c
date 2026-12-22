@@ -6,6 +6,7 @@
 #include "protocol.h"
 #include "scheduler.h"
 #include "session.h"
+#include "workspace.h"
 
 #include <errno.h>
 #include <limits.h>
@@ -19,6 +20,7 @@ static int usage(const char *program) {
 	fprintf(stderr, "       %s connect|disconnect <host>\n", program);
 	fprintf(stderr, "       %s exec <host> <command> [args...]\n", program);
 	fprintf(stderr, "       %s ping <host> [-c count]\n", program);
+	fprintf(stderr, "       %s sync --dry-run <directory>\n", program);
 	fprintf(stderr, "       %s worker\n", program);
 	return 1;
 }
@@ -29,6 +31,7 @@ int main(int argc, char *argv[]) {
 			"       distx connect|disconnect <host>\n"
 			"       distx exec <host> <command> [args...]\n"
 			"       distx ping <host> [-c count]\n"
+			"       distx sync --dry-run <directory>\n"
 			"       distx worker\n"
 			"\nCommands:\n"
 			"  run        Execute a command\n"
@@ -36,6 +39,7 @@ int main(int argc, char *argv[]) {
 			"  disconnect Close the session after the current command\n"
 			"  exec       Run a worker command with piped or redirected stdin\n"
 			"  ping       Measure worker round trips in one session (default 1)\n"
+			"  sync       Preview workspace files locally without transferring anything\n"
 			"  worker     Serve PING, EXEC, EXECV, EXECI and QUIT on stdin\n"
 			"\nOptions:\n"
 			"  --host <host>  Run via SSH or use localhost to run locally\n"
@@ -62,6 +66,9 @@ int main(int argc, char *argv[]) {
 
 	if (argc == 2 && strcmp(argv[1], "worker") == 0)
 		return run_worker();
+
+	if (argc == 4 && !strcmp(argv[1], "sync") && !strcmp(argv[2], "--dry-run"))
+		return preview_workspace(argv[3]);
 
 	if (argc == 3 && (!strcmp(argv[1], "connect") || !strcmp(argv[1], "disconnect"))) {
 		if (!*argv[2] || argv[2][0] == '-')
