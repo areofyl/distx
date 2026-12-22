@@ -3,16 +3,19 @@
 #endif
 
 #include "workspace.h"
+#include "process.h"
 
 #include <blake3.h>
 #include <dirent.h>
 #include <errno.h>
+#include <inttypes.h>
 #include <limits.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 static bool build_directory(const char *name) {
 	return !strcmp(name, "build") || !strcmp(name, "target") ||
@@ -30,7 +33,7 @@ static bool generated_file(const char *name) {
 		!strcmp(ext, ".rlib"));
 }
 
-static int preview_file(const char *path, const char *relative, mode_t mode) {
+static int hash_file(const char *path, const char *relative, const struct stat *st, FILE *manifest) {
 	FILE *file = fopen(path, "rb");
 	if (!file) {
 		perror(path);
@@ -38,7 +41,7 @@ static int preview_file(const char *path, const char *relative, mode_t mode) {
 	}
 
 	unsigned char buffer[64 * 1024];
-	bool executable = mode & (S_IXUSR | S_IXGRP | S_IXOTH);
+	bool executable = st->st_mode & (S_IXUSR | S_IXGRP | S_IXOTH);
 	size_t n = fread(buffer, 1, executable ? 4 : sizeof(buffer), file);
 	/* Keep executable scripts, but skip compiled ELF programs without a suffix. */
 	if (executable && n == 4 && !memcmp(buffer, "\177ELF", 4)) {
@@ -69,14 +72,16 @@ static int preview_file(const char *path, const char *relative, mode_t mode) {
 	}
 	hash[sizeof(hash) - 1] = '\0';
 
-	if (printf("%s  %s\n", hash, relative) < 0) {
-		perror("stdout");
+	/* NUL terminates each record so filenames may contain whitespace. */
+	if (fprintf(manifest, "%s %d %jd %jd %ld %s%c", hash, executable, (intmax_t)st->st_size,
+		(intmax_t)st->st_mtim.tv_sec, st->st_mtim.tv_nsec, relative, 0) < 0) {
+		perror("workspace manifest");
 		return 1;
 	}
 	return 0;
 }
 
-static int scan_directory(char path[PATH_MAX], size_t prefix) {
+static int scan_directory(char path[PATH_MAX], size_t prefix, FILE *manifest) {
 	struct dirent **entries;
 	int count = scandir(path, &entries, NULL, alphasort);
 	if (count < 0) {
@@ -95,7 +100,9 @@ static int scan_directory(char path[PATH_MAX], size_t prefix) {
 	for (int i = 0; i < count; i++) {
 		const char *name = entries[i]->d_name;
 		if (!strcmp(name, ".") || !strcmp(name, "..") || !strcmp(name, ".git") ||
-			!strcmp(name, ".distx"))
+			!strcmp(name, ".distx") || !strcmp(name, ".ssh") || !strcmp(name, ".gnupg") ||
+			!strcmp(name, ".aws") || !strcmp(name, ".netrc") || !strcmp(name, ".env") ||
+			!strncmp(name, ".env.", 5))
 			continue;
 
 		size_t length = strlen(name);
@@ -114,9 +121,9 @@ static int scan_directory(char path[PATH_MAX], size_t prefix) {
 			break;
 		}
 		if (S_ISDIR(st.st_mode) && !build_directory(name))
-			status = scan_directory(path, prefix);
+			status = scan_directory(path, prefix, manifest);
 		else if (S_ISREG(st.st_mode) && !generated_file(name))
-			status = preview_file(path, path + prefix, st.st_mode);
+			status = hash_file(path, path + prefix, &st, manifest);
 		if (status)
 			break;
 	}
@@ -127,7 +134,11 @@ static int scan_directory(char path[PATH_MAX], size_t prefix) {
 	return status;
 }
 
-int preview_workspace(const char *directory) {
+static char sync_helper[] =
+#include "../build/sync.inc"
+;
+
+static int process_workspace(const char *directory, char *host, char *args[], bool verbose) {
 	char path[PATH_MAX];
 	size_t length = strlen(directory);
 	if (length >= sizeof(path)) {
@@ -136,10 +147,67 @@ int preview_workspace(const char *directory) {
 		return 1;
 	}
 	memcpy(path, directory, length + 1);
-	int status = scan_directory(path, 0);
-	if (fflush(stdout) == EOF) {
-		perror("stdout");
+	FILE *manifest = tmpfile();
+	if (!manifest) {
+		perror("workspace manifest");
 		return 1;
 	}
+	int status = 1;
+	if (scan_directory(path, 0, manifest))
+		goto done;
+	if (fseek(manifest, 0, SEEK_SET)) {
+		perror("workspace manifest");
+		goto done;
+	}
+
+	/* Leave the command's stdin intact and pass the manifest on a separate fd. */
+	int fd = dup(fileno(manifest));
+	if (fd < 0) {
+		perror("workspace manifest");
+		goto done;
+	}
+	char number[32];
+	snprintf(number, sizeof(number), "%d", fd);
+	char *prefix[] = {
+		"python3", "-I", "-c", sync_helper, number, (char *)directory,
+		host ? host : "", verbose ? "1" : "0"
+	};
+	size_t count = 0, start = sizeof(prefix) / sizeof(*prefix);
+	while (args && args[count])
+		count++;
+	char **command = calloc(start + count + 1, sizeof(*command));
+	if (command) {
+		memcpy(command, prefix, sizeof(prefix));
+		if (count)
+			memcpy(command + start, args, count * sizeof(*args));
+		status = run_stage("Workspace helper", command, STDIN_FILENO, STDOUT_FILENO);
+		free(command);
+	} else {
+		perror("workspace command");
+	}
+	close(fd);
+done:
+	fclose(manifest);
 	return status;
+}
+
+int preview_workspace(const char *directory) {
+	return process_workspace(directory, NULL, NULL, false);
+}
+
+int run_workspace(char *host, char *args[], bool verbose) {
+	char path[PATH_MAX];
+	struct stat cwd, home;
+	const char *dir = getenv("HOME");
+	if (stat(".", &cwd) < 0 || !getcwd(path, sizeof(path))) {
+		perror("workspace");
+		return 1;
+	}
+	if (!strcmp(path, "/") || (dir && !stat(dir, &home) &&
+		home.st_dev == cwd.st_dev && home.st_ino == cwd.st_ino)) {
+		fprintf(stderr, "[distx] Refusing to sync home or root. Run from a project directory.\n");
+		return 1;
+	}
+
+	return process_workspace(".", host, args, verbose);
 }

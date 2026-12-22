@@ -16,10 +16,15 @@ build:
 
 build/main.o: src/process.h src/protocol.h src/scheduler.h src/session.h src/workspace.h
 build/workspace.o: CPPFLAGS += $(BLAKE3_CFLAGS)
-build/workspace.o: src/workspace.h
+build/workspace.o: src/workspace.h src/process.h build/sync.inc
+
+# Embed the helper so a standalone distx binary can run it on both machines.
+build/sync.inc: src/sync.py | build
+	python3 -c 'import json, sys; print(json.dumps(sys.stdin.read()))' < $< > $@.tmp
+	mv $@.tmp $@
 build/process.o: src/process.h
 build/compiler.o: src/compiler.h src/process.h src/session.h
-build/scheduler.o: src/scheduler.h src/compiler.h src/process.h
+build/scheduler.o: src/scheduler.h src/compiler.h src/process.h src/workspace.h
 build/protocol.o build/worker.o: src/protocol.h
 build/session.o: src/session.h src/process.h src/protocol.h
 
@@ -29,6 +34,7 @@ TEST_OBJECTS = $(addprefix .distx-test/,$(addsuffix .o,main 1 2 3 4 5 6 7 8 9 10
 .PHONY: test test-sync $(TEST_OBJECTS) clean
 test-sync: distx
 	sh tests/sync.sh
+	sh tests/workspace.sh
 
 test: $(TEST_OBJECTS) | test-sync
 	$(TEST_CC) $(LDFLAGS) -o .distx-test/check $^ $(LDLIBS)
@@ -64,7 +70,7 @@ $(BENCH_OBJECTS): .distx-test/bench-%.o: benchmark.awk distx | .distx-test
 endif
 
 clean:
-	$(RM) distx $(OBJECTS)
+	$(RM) distx $(OBJECTS) build/sync.inc
 	$(RM) $(TEST_OBJECTS) .distx-test/check
 	$(RM) .distx-test/bench-*.o .distx-test/bench-*.c .distx-test/benchmark
 

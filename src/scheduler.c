@@ -5,6 +5,7 @@
 #include "scheduler.h"
 #include "compiler.h"
 #include "process.h"
+#include "workspace.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -19,6 +20,7 @@
 struct job {
 	char **args;
 	bool verbose;
+	bool sync;
 	int count;
 	double started;
 	struct compilation compile;
@@ -30,7 +32,8 @@ static int execute_job(char *host, const struct job *job) {
 	if (job->compile.src)
 		return compile_remote(host, job->args, job->count, &job->compile);
 	double start = profiling() ? now_ms() : 0;
-	int status = run_ssh(host, job->args, STDIN_FILENO, STDOUT_FILENO);
+	int status = job->sync ? run_workspace(host, job->args, job->verbose) :
+		run_ssh(host, job->args, STDIN_FILENO, STDOUT_FILENO);
 	if (profiling())
 		report_time("Remote execution total", start);
 	return status;
@@ -223,11 +226,25 @@ cleanup:
 	return status;
 }
 
-int run_job(char *host, char *args[], int count, bool verbose) {
+static bool build_command(char *args[]) {
+	const char *tool = strrchr(args[0], '/');
+	tool = tool ? tool + 1 : args[0];
+	if (!strcmp(tool, "make") || !strcmp(tool, "gmake") || !strcmp(tool, "ninja"))
+		return true;
+	if (!args[1])
+		return false;
+	bool build = !strcmp(args[1], "build") || !strcmp(args[1], "test");
+	if (!strcmp(tool, "cargo"))
+		return build || !strcmp(args[1], "check") || !strcmp(args[1], "run");
+	return !strcmp(tool, "go") && build;
+}
+
+int run_job(char *host, char *args[], int count, bool verbose, enum sync_mode sync) {
 	struct job job = {.args = args, .verbose = verbose, .count = count};
 	if (profiling())
 		job.started = now_ms();
-	if (!can_distribute(args, count, &job.compile))
+	job.sync = sync == SYNC_ON || (sync == SYNC_AUTO && build_command(args));
+	if (!job.sync && !can_distribute(args, count, &job.compile))
 		return run_on_host("localhost", &job);
 
 	if (!host)
