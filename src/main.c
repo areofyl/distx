@@ -16,7 +16,7 @@
 #include <unistd.h>
 
 static int usage(const char *program) {
-	fprintf(stderr, "Usage: %s run [--verbose] [--profile] [--sync|--no-sync] [--host <host>] <command> [args...]\n", program);
+	fprintf(stderr, "Usage: %s run [--verbose] [--profile] [--sync|--no-sync] [--output <path>] [--host <host>] <command> [args...]\n", program);
 	fprintf(stderr, "       %s connect|disconnect <host>\n", program);
 	fprintf(stderr, "       %s exec <host> <command> [args...]\n", program);
 	fprintf(stderr, "       %s ping <host> [-c count]\n", program);
@@ -27,7 +27,7 @@ static int usage(const char *program) {
 
 int main(int argc, char *argv[]) {
 	if (argc == 2 && strcmp(argv[1], "--help") == 0) {
-		puts("Usage: distx run [--verbose] [--profile] [--sync|--no-sync] [--host <host>] <command> [args...]\n"
+		puts("Usage: distx run [--verbose] [--profile] [--sync|--no-sync] [--output <path>] [--host <host>] <command> [args...]\n"
 			"       distx connect|disconnect <host>\n"
 			"       distx exec <host> <command> [args...]\n"
 			"       distx ping <host> [-c count]\n"
@@ -45,13 +45,15 @@ int main(int argc, char *argv[]) {
 			"  --host <host>  Run via SSH or use localhost to run locally\n"
 			"  --sync         Sync the current directory before any remote command\n"
 			"  --no-sync      Run remotely without synchronizing the workspace\n"
+			"  --output <path>  Sync and return one workspace-relative file after success\n"
 			"  --verbose      Print the selected host to stderr\n"
 			"  --profile      Print timings to stderr (worker detail uses Perl Time::HiRes)\n"
 			"  --help         Show help\n"
 			"  --version      Show version\n"
 			"\nRemote workspaces (Python 3 on both machines):\n"
 			"  make, gmake, ninja, cargo build/check/test/run and go build/test sync automatically.\n"
-			"  Preview with distx sync --dry-run . before using a trusted host. Outputs stay remote.\n"
+			"  Preview with distx sync --dry-run . before using a trusted host.\n"
+			"  cargo build returns binaries under target/ automatically. Use --output for other files.\n"
 			"\nRemote C compilation:\n"
 			"  cc -c file.c -o file.o  Send one source and save the object locally\n"
 			"  make -j12 CC=\"distx run cc\"  Distribute C compilations and link locally\n"
@@ -108,6 +110,7 @@ int main(int argc, char *argv[]) {
 	bool verbose = false;
 	enum sync_mode sync = SYNC_AUTO;
 	char *host = NULL;
+	char *output = NULL;
 	int i = 2;
 	while (i < argc) {
 		if (strcmp(argv[i], "--verbose") == 0) {
@@ -117,6 +120,11 @@ int main(int argc, char *argv[]) {
 			if (sync != SYNC_AUTO)
 				return usage(argv[0]);
 			sync = !strcmp(argv[i++], "--sync") ? SYNC_ON : SYNC_OFF;
+		} else if (!strcmp(argv[i], "--output")) {
+			if (output || i + 1 >= argc || !argv[i + 1][0] || argv[i + 1][0] == '-')
+				return usage(argv[0]);
+			output = argv[i + 1];
+			i += 2;
 		} else if (strcmp(argv[i], "--profile") == 0) {
 			enable_profiling();
 			i++;
@@ -129,8 +137,8 @@ int main(int argc, char *argv[]) {
 			break;
 		}
 	}
-	if (i == argc)
+	if (i == argc || (output && sync == SYNC_OFF))
 		return usage(argv[0]);
 
-	return run_job(host, &argv[i], argc - i, verbose, sync);
+	return run_job(host, &argv[i], argc - i, verbose, sync, output);
 }

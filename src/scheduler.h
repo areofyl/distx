@@ -5,6 +5,6 @@
 
 enum sync_mode { SYNC_AUTO, SYNC_ON, SYNC_OFF };
 
-int run_job(char *host, char *args[], int count, bool verbose, enum sync_mode sync);
+int run_job(char *host, char *args[], int count, bool verbose, enum sync_mode sync, char *output);
 
 #endif

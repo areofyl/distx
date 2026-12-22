@@ -7,6 +7,7 @@ from pathlib import Path
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 
 RECEIVER = r'''
@@ -48,7 +49,7 @@ def stamp(path):
 	return [st.st_ino, st.st_size, st.st_ctime_ns, st.st_mtime_ns, st.st_mode]
 
 source = sys.stdin.buffer
-key, files, command = json.loads(source.readline())
+key, files, command, output, cargo = json.loads(source.readline())
 if len(key) != 64 or any(c not in '0123456789abcdef' for c in key):
 	sys.exit("distx: invalid workspace key")
 base = private_dir(Path.home() / '.distx')
@@ -108,8 +109,66 @@ with tempfile.TemporaryDirectory(dir=project) as staging:
 		os.replace(saved, manifest)
 os.chdir(root)
 print('READY', flush=True)
+# Commands returning artifacts use length-prefixed stdout and file records.
+def relay(data):
+	print(json.dumps(['stdout', len(data)]), flush=True)
+	sys.stdout.buffer.write(data)
+	sys.stdout.buffer.flush()
+
+def build():
+	if not output and not cargo:
+		os.execvp(command[0], command)
+	import subprocess
+	artifacts = {output} if output else set()
+	if cargo:
+		command.insert(2, '--message-format=json-render-diagnostics')
+	with subprocess.Popen(command, stdout=subprocess.PIPE) as child:
+		if cargo:
+			for line in child.stdout:
+				try:
+					record = json.loads(line)
+				except ValueError:
+					relay(line)
+					continue
+				if record.get('reason') != 'compiler-artifact' or not record.get('executable'):
+					continue
+				if not set(record['target']['kind']).intersection(('bin', 'example')):
+					continue
+				name = os.path.relpath(record['executable'], root)
+				if name.startswith('target/'):
+					artifacts.add(name)
+				else:
+					print('distx: skipping binary outside target/. Use --output for a custom path.', file=sys.stderr)
+		else:
+			while True:
+				data = child.stdout.read1(65536)
+				if not data:
+					break
+				relay(data)
+		status = child.wait()
+		if status:
+			sys.exit(status if status > 0 else 128 - status)
+
+	for name in sorted(artifacts):
+		path = destination(name)
+		info = stamp(path)
+		if not info:
+			sys.exit('distx: missing or unsafe output: ' + name)
+		with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), 'rb') as f:
+			size = info[1]
+			print(json.dumps(['file', name, size, bool(info[4] & 0o111)]), flush=True)
+			while size:
+				data = f.read(min(size, 65536))
+				if not data:
+					sys.exit('distx: truncated output: ' + name)
+				sys.stdout.buffer.write(data)
+				size -= len(data)
+		if stamp(path) != info:
+			sys.exit('distx: output changed during transfer: ' + name)
+	print(json.dumps(['done']), flush=True)
+
 try:
-	os.execvp(command[0], command)
+	build()
 except OSError as e:
 	print('distx:', e, file=sys.stderr)
 	sys.exit(127 if isinstance(e, FileNotFoundError) else 126)
@@ -163,19 +222,91 @@ def forward_input(fd):
 	finally:
 		os.close(fd)
 
+def output_path(name):
+	path = Path(name)
+	if (not name or path.is_absolute() or not path.name or '..' in path.parts or
+		'.git' in path.parts or '.distx' in path.parts):
+		sys.exit('distx: expected a workspace-relative output file: ' + name)
+	if any(p.is_symlink() for p in (path, *path.parents)) or (path.exists() and not path.is_file()):
+		sys.exit('distx: unsafe output path: ' + name)
+	return path
+
+def copy_record(stream, dest, size):
+	if not isinstance(size, int) or size < 0:
+		sys.exit('distx: invalid output size')
+	while size:
+		data = stream.read(min(size, 65536))
+		if not data:
+			sys.exit('distx: truncated build output')
+		dest.write(data)
+		size -= len(data)
+	dest.flush()
+
+def receive_outputs(proc, output, verbose):
+	# Stage beside the destination. A failed command or SSH connection must
+	# leave the last successful build untouched.
+	pending = {}
+	try:
+		while True:
+			line = proc.stdout.readline()
+			if not line:
+				status = proc.wait()
+				if not status:
+					sys.exit('distx: incomplete build response')
+				return status
+			kind, *args = json.loads(line)
+			if kind == 'stdout':
+				copy_record(proc.stdout, sys.stdout.buffer, *args)
+			elif kind == 'file':
+				name, size, executable = args
+				path = output_path(name)
+				expected = name == output if output else path.parts[0] == 'target'
+				if path in pending or not expected:
+					sys.exit('distx: unexpected output: ' + name)
+				path.parent.mkdir(parents=True, exist_ok=True)
+				with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+					pending[path] = tmp.name
+					copy_record(proc.stdout, tmp, size)
+					os.fchmod(tmp.fileno(), 0o700 if executable else 0o600)
+			elif kind == 'done':
+				break
+			else:
+				sys.exit('distx: invalid build response')
+		if proc.stdout.read(1) or (output and not pending):
+			sys.exit('distx: invalid build output')
+		status = proc.wait()
+		if status:
+			return status
+		for path, tmp in pending.items():
+			os.replace(tmp, path)
+			if verbose:
+				print(f'[distx] Retrieved {path}', file=sys.stderr)
+		return 0
+	finally:
+		for tmp in pending.values():
+			try:
+				os.unlink(tmp)
+			except FileNotFoundError:
+				pass
+
 def run():
 	os.chdir(sys.argv[2])
 	files, times = read_manifest(int(sys.argv[1]))
-	host, verbose, *command = sys.argv[3:]
+	host, verbose, output, *command = sys.argv[3:]
 	if not host:
 		for name, info in files.items():
 			print(info[0], name, sep='  ')
 		return 0
 
+	if output:
+		output = str(output_path(output))
+		files.pop(output, None)
+	cargo = (not output and Path(command[0]).name == 'cargo' and command[1:2] == ['build']
+		and not any(arg.startswith('--message-format') for arg in command))
 	key = hashlib.sha256(os.fsencode(socket.gethostname() + '\0' + os.getcwd())).hexdigest()
 	ssh = ['ssh', '-T', '--', host, 'python3 -I -c ' + shlex.quote(RECEIVER)]
 	with subprocess.Popen(ssh, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
-		proc.stdin.write(json.dumps([key, files, command]).encode() + b'\n')
+		proc.stdin.write(json.dumps([key, files, command, output, cargo]).encode() + b'\n')
 		proc.stdin.flush()
 		reply = proc.stdout.readline()
 		if not reply:
@@ -190,10 +321,12 @@ def run():
 		if verbose == '1':
 			print(f'[distx] Sync: {len(needed)} sent, {len(files)-len(needed)} unchanged, '
 				f'{removed} removed', file=sys.stderr)
-		# Only command I/O follows the handshake. Keep stdin separate until then.
+		# Forward stdin only after the receiver has consumed the workspace.
 		writer = os.dup(proc.stdin.fileno())
 		proc.stdin.close()
 		threading.Thread(target=forward_input, args=(writer,), daemon=True).start()
+		if output or cargo:
+			return receive_outputs(proc, output, verbose == '1')
 		while True:
 			chunk = proc.stdout.read1(65536)
 			if not chunk:

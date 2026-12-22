@@ -138,7 +138,7 @@ static char sync_helper[] =
 #include "../build/sync.inc"
 ;
 
-static int process_workspace(const char *directory, char *host, char *args[], bool verbose) {
+static int process_workspace(const char *directory, char *host, char *args[], bool verbose, char *output) {
 	char path[PATH_MAX];
 	size_t length = strlen(directory);
 	if (length >= sizeof(path)) {
@@ -170,7 +170,7 @@ static int process_workspace(const char *directory, char *host, char *args[], bo
 	snprintf(number, sizeof(number), "%d", fd);
 	char *prefix[] = {
 		"python3", "-I", "-c", sync_helper, number, (char *)directory,
-		host ? host : "", verbose ? "1" : "0"
+		host ? host : "", verbose ? "1" : "0", output ? output : ""
 	};
 	size_t count = 0, start = sizeof(prefix) / sizeof(*prefix);
 	while (args && args[count])
@@ -192,10 +192,10 @@ done:
 }
 
 int preview_workspace(const char *directory) {
-	return process_workspace(directory, NULL, NULL, false);
+	return process_workspace(directory, NULL, NULL, false, NULL);
 }
 
-int run_workspace(char *host, char *args[], bool verbose) {
+int run_workspace(char *host, char *args[], bool verbose, char *output) {
 	char path[PATH_MAX];
 	struct stat cwd, home;
 	const char *dir = getenv("HOME");
@@ -209,5 +209,5 @@ int run_workspace(char *host, char *args[], bool verbose) {
 		return 1;
 	}
 
-	return process_workspace(".", host, args, verbose);
+	return process_workspace(".", host, args, verbose, output);
 }

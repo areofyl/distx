@@ -64,6 +64,36 @@ remote --no-sync make > "$tmp/result"
 test "$(cat "$tmp/result")" = plain
 if grep -q 'Sync:' "$tmp/log"; then exit 1; fi
 
+# Keep command stdout separate from binary files. Preserve the previous output on failure.
+"$distx" run --host test-host --output 'build/my file' sh -c \
+	'mkdir -p build && cat > "build/my file" && printf "done" && cat "build/my file"' \
+	< "$distx" > "$tmp/result"
+cmp "$distx" 'build/my file'
+(printf done; cat "$distx") | cmp - "$tmp/result"
+status=0
+remote --output 'build/my file' sh -c 'echo bad > "build/my file"; exit 37' || status=$?
+test "$status" -eq 37
+cmp "$distx" 'build/my file'
+if remote --output build/missing true; then exit 1; fi
+if remote --output ../outside true; then exit 1; fi
+if remote --output build/link ln -s /etc/passwd build/link; then exit 1; fi
+ln -s "$tmp" local-link
+if remote --output local-link/outside true; then exit 1; fi
+test ! -e "$tmp/outside"
+if remote --no-sync --output file true; then exit 1; fi
+
+# Cargo reports fresh binaries even on a cached rebuild.
+if command -v cargo >/dev/null && command -v rustc >/dev/null; then
+	mkdir src
+	printf '[package]\nname = "distx-example"\nversion = "0.1.0"\nedition = "2021"\n' > Cargo.toml
+	printf 'fn main() { println!("returned"); }\n' > src/main.rs
+	remote cargo build --offline
+	test "$(target/debug/distx-example)" = returned
+	mv target/debug/distx-example "$tmp/first"
+	remote cargo build --offline
+	cmp "$tmp/first" target/debug/distx-example
+fi
+
 # Failed transfers must not launch a command or follow remote directory symlinks.
 remote --sync sh -c 'ln -s "$HOME" unsafe'
 mkdir unsafe
