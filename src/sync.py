@@ -21,6 +21,7 @@ import zlib
 
 SIZE = struct.Struct('!i')
 BLOCK = 65536
+CACHE_SLOTS = 8
 
 def read_exact(stream, size):
 	data = stream.read(size)
@@ -169,6 +170,24 @@ def private_dir(path):
 		sys.exit("distx: unsafe workspace directory " + str(path))
 	return path
 
+def remember_signatures(outputs):
+	# Resolve all references against the snapshot advertised by the last
+	# response before admitting new entries that could evict them.
+	previous = set(signature_cache)
+	for local in outputs.values():
+		if local[3] is None:
+			# A missing reference still permits a verified literal transfer.
+			local[3] = signature_cache.get(local[2], [])
+	for local in outputs.values():
+		digest, chunks = local[2:]
+		if chunks:
+			signature_cache.pop(digest, None)
+			signature_cache[digest] = chunks
+			if len(signature_cache) > CACHE_SLOTS:
+				del signature_cache[next(iter(signature_cache))]
+	if previous != signature_cache.keys():
+		return list(signature_cache)
+
 def request(line, stack):
 	def destination(name, create=False):
 		parts = name.split('/')
@@ -225,6 +244,7 @@ def request(line, stack):
 	inline = local_outputs is not None
 	if not inline:
 		local_outputs = json.loads(source.readline())
+	cache_update = remember_signatures(local_outputs) if persistent else None
 
 	# Receive all changes before touching the previous build tree.
 	with tempfile.TemporaryDirectory(dir=project) as staging:
@@ -351,8 +371,9 @@ def request(line, stack):
 	except OSError as e:
 		relay((f'distx: {e}\n').encode(), 'stderr')
 		status = 127 if isinstance(e, FileNotFoundError) else 126
-	print(json.dumps(['done', status]), flush=True)
+	print(json.dumps(['done', status, cache_update]), flush=True)
 
+signature_cache = {}
 source = sys.stdin.buffer
 persistent = len(sys.argv) > 1
 while True:
@@ -433,6 +454,23 @@ def copy_record(stream, dest, size):
 		size -= len(data)
 	dest.flush()
 
+class ArtifactCache:
+	# Requests run in separate children, serialized by the session broker.
+	# These anonymous mappings live only as long as the SSH worker.
+	def __init__(self):
+		import mmap
+		self.slots = [mmap.mmap(-1, 1024 * 1024) for _ in range(CACHE_SLOTS)]
+		self.remote = mmap.mmap(-1, 65 * CACHE_SLOTS)
+		self.remote[:] = b" " * len(self.remote)
+
+	def update_remote(self, digests):
+		if len(digests) > CACHE_SLOTS or any(len(d) != 64 for d in digests):
+			sys.exit('distx: invalid worker signature cache')
+		self.remote[:] = ' '.join(digests).encode('ascii').ljust(len(self.remote))
+
+	def has_signatures(self, digest):
+		return digest.encode('ascii') in self.remote[:].split()
+
 def artifact_stamp(st):
 	return (st.st_dev, st.st_ino, st.st_mode, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
 
@@ -440,7 +478,7 @@ def local_fingerprint(f, name, st, cache, verbose):
 	stamp = artifact_stamp(st)
 	if cache:
 		path = os.path.abspath(name)
-		slot = cache[hash(path) % len(cache)]
+		slot = cache.slots[hash(path) % CACHE_SLOTS]
 		# The hash selects a slot only. Compare the full key before reuse.
 		key = json.dumps([path, stamp]).encode() + b'\n'
 		if slot[:len(key)] == key:
@@ -471,10 +509,14 @@ def local_artifacts(candidates, output, cargo, cache, verbose):
 			st = os.fstat(f.fileno())
 			stamps[name] = artifact_stamp(st)
 			digest, signatures = local_fingerprint(f, name, st, cache, verbose)
+			if cache and cache.has_signatures(digest):
+				if verbose:
+					print(f'[distx] Reused worker chunk signatures for {name}', file=sys.stderr)
+				signatures = None
 			known[name] = [st.st_size, bool(st.st_mode & 0o111), digest, signatures]
 	return known, stamps
 
-def receive_outputs(proc, output, verbose, stamps, client):
+def receive_outputs(proc, output, verbose, stamps, client, cache=None):
 	# Stage beside the destination. A failed command or SSH connection must
 	# leave the last successful build untouched.
 	pending = {}
@@ -513,7 +555,9 @@ def receive_outputs(proc, output, verbose, stamps, client):
 					stats[path] = (received, size, reused)
 					os.fchmod(tmp.fileno(), 0o700 if executable else 0o600)
 			elif kind == 'done':
-				status, = args
+				status, digests = args
+				if cache and digests is not None:
+					cache.update_remote(digests)
 				break
 			else:
 				sys.exit('distx: invalid build response')
@@ -619,7 +663,7 @@ def workspace(manifest, host, verbose, output, command, worker=None, client=None
 				total = sum(files[name][2] for name in needed)
 				print(f'[distx] Uploaded {sent} bytes for {total} bytes', file=sys.stderr)
 		if worker is not None:
-			return receive_outputs(proc, output, verbose == '1', stamps, client)
+			return receive_outputs(proc, output, verbose == '1', stamps, client, cache)
 		# Forward stdin only after the receiver has consumed the workspace.
 		writer = os.dup(proc.stdin.fileno())
 		proc.stdin.close()
@@ -656,10 +700,7 @@ def local_request(client, host, worker, cache):
 	return workspace(manifest, host, verbose.decode(), os.fsdecode(output), command, worker, client, cache)
 
 def serve(host):
-	# The broker serializes requests. Shared anonymous mappings let successive
-	# forked children reuse signatures without writing them to the project.
-	import mmap
-	cache = [mmap.mmap(-1, 1024 * 1024) for _ in range(8)]
+	cache = ArtifactCache()
 	ssh = ssh_command(host)
 	ssh[-1] += ' ' + hashlib.sha256(RECEIVER.encode()).hexdigest()
 	# Only the child touches the SSH streams. Fork after imports so requests

@@ -145,8 +145,19 @@ remote --output 'build/my file' true
 remote --output 'build/my file' true
 if [ "${1:-}" = --connected ]; then
 	grep -q 'Reused fingerprint for build/my file' "$tmp/log"
+	grep -q 'Reused worker chunk signatures for build/my file' "$tmp/log"
+	# Cycle through eight different contents. The oldest worker entry must
+	# be sent again on its first use, then referenced on the following build.
+	for n in 1 2 3 4 5 6 7 8; do
+		echo "$n" > build/evict
+		remote --output build/evict sh -c 'echo "$1" > build/evict' sh "$n"
+	done
+	remote --output 'build/my file' true
+	if grep -q 'Reused worker chunk signatures' "$tmp/log"; then exit 1; fi
+	remote --output 'build/my file' true
+	grep -q 'Reused worker chunk signatures for build/my file' "$tmp/log"
 else
-	if grep -q 'Reused fingerprint' "$tmp/log"; then exit 1; fi
+	if grep -Eq 'Reused fingerprint|Reused worker chunk signatures' "$tmp/log"; then exit 1; fi
 fi
 
 # Same-size edits must invalidate the cache even if mtime is restored.
@@ -200,6 +211,7 @@ DISTX_COMPRESS=0 remote --output build/delta cp payload build/delta
 grep -q '116 bytes transferred for 49156 bytes, 49152 reused locally' "$tmp/log"
 if [ "${1:-}" = --connected ]; then
 	grep -q 'Reused fingerprint for build/delta' "$tmp/log"
+	grep -q 'Reused worker chunk signatures for build/delta' "$tmp/log"
 fi
 cmp payload build/delta
 
@@ -237,6 +249,10 @@ if command -v cargo >/dev/null && command -v rustc >/dev/null; then
 	test "$(target/debug/distx-example)" = returned
 	remote cargo build --offline
 	grep -q 'Unchanged target/debug/distx-example' "$tmp/log"
+	if [ "${1:-}" = --connected ]; then
+		remote cargo build --offline
+		grep -q 'Reused worker chunk signatures for target/debug/distx-example' "$tmp/log"
+	fi
 	mv target/debug/distx-example "$tmp/first"
 	remote cargo build --offline
 	cmp "$tmp/first" target/debug/distx-example
