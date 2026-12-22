@@ -14,6 +14,7 @@ import threading
 # Shared by the embedded SSH receiver and client.
 TRANSFER = r'''
 import hashlib
+import re
 import struct
 import zlib
 
@@ -26,29 +27,59 @@ def read_exact(stream, size):
 		sys.exit('distx: truncated transfer')
 	return data
 
-# Bound the signature list for large binaries. Both ends derive the block
-# size from the old artifact, even if the new one grows or shrinks.
-def artifact_block(size):
-	return min(1024 * 1024, max(16384, ((size + 8191) // 8192)))
+# Scan candidate bytes in C, then test a 32-byte content window only at
+# those positions. A looser condition after the midpoint limits long chunks.
+CANDIDATE = re.compile(b'[' + bytes(range(1, 256, 16)) + b']')
+OFFSET = struct.Struct('!Q')
 
-# A negative length refers to a block in the old local file, indexed from 1.
-# A positive length below the decoded size denotes a zlib-compressed block.
+def artifact_block(size):
+	# Power-of-two caps keep signatures bounded as binaries grow.
+	return 1 << min(20, max(13, (size // 2048).bit_length()))
+
+def chunk_end(data, limit):
+	for candidate in CANDIDATE.finditer(data, limit // 8 - 1, limit):
+		end = candidate.end()
+		mask = limit // (16 if end < limit // 2 else 128) - 1
+		if not zlib.crc32(data[end-32:end]) & mask:
+			return end
+	return min(len(data), limit)
+
+def chunks(stream, size, limit):
+	buffer = b''
+	while size or buffer:
+		if len(buffer) < limit and size:
+			n = min(size, max(BLOCK, limit))
+			buffer += read_exact(stream, n)
+			size -= n
+		end = chunk_end(buffer, limit)
+		yield buffer[:end]
+		buffer = buffer[end:]
+
+def fixed_blocks(stream, size):
+	while size:
+		data = read_exact(stream, min(size, BLOCK))
+		size -= len(data)
+		yield data
+
+# With a local basis, send a decoded length before each literal. A negative
+# length followed by a byte offset copies a chunk from the previous file.
 def send_blocks(src, dest, size, compress, local=None, verify=False):
-	block = artifact_block(local[0]) if local else BLOCK
-	indices = {sig: i for i, sig in enumerate(local[3])} if local else {}
+	indices = {sig: pos for pos, sig in local[3]} if local else {}
 	digest = hashlib.sha256() if verify else None
 	sent = 0
-	while size:
-		data = read_exact(src, min(size, block))
-		size -= len(data)
+	blocks = chunks(src, size, artifact_block(local[0])) if local else fixed_blocks(src, size)
+	for data in blocks:
 		if digest:
 			digest.update(data)
-		if indices:
-			index = indices.get(hashlib.sha256(data).hexdigest())
-			if index is not None:
-				dest.write(SIZE.pack(-1 - index))
-				sent += SIZE.size
+		if local:
+			offset = indices.get(hashlib.sha256(data).hexdigest())
+			if offset is not None:
+				dest.write(SIZE.pack(-len(data)))
+				dest.write(OFFSET.pack(offset))
+				sent += SIZE.size + OFFSET.size
 				continue
+			dest.write(SIZE.pack(len(data)))
+			sent += SIZE.size
 		payload = zlib.compress(data, 1) if compress and len(data) >= 128 else data
 		if len(payload) >= len(data):
 			payload = data
@@ -64,25 +95,31 @@ def receive_blocks(src, dest, size, basis=None, verify=False):
 	if not isinstance(size, int) or size < 0:
 		sys.exit('distx: invalid transfer size')
 	old_size = os.fstat(basis.fileno()).st_size if basis else 0
-	block = artifact_block(old_size) if basis else BLOCK
+	limit = artifact_block(old_size) if basis else BLOCK
 	digest = hashlib.sha256() if verify else None
 	received = reused = 0
 	while size:
-		length = min(size, block)
-		n, = SIZE.unpack(read_exact(src, SIZE.size))
-		received += SIZE.size
-		if n < 0:
-			offset = (-1 - n) * block
-			if not basis or offset + length > old_size:
+		length = min(size, limit)
+		if basis:
+			length, = SIZE.unpack(read_exact(src, SIZE.size))
+			received += SIZE.size
+			if not 0 < abs(length) <= min(size, limit):
+				sys.exit('distx: invalid chunk length')
+		if length < 0:
+			length = -length
+			offset, = OFFSET.unpack(read_exact(src, OFFSET.size))
+			received += OFFSET.size
+			if offset + length > old_size:
 				sys.exit('distx: invalid block reference')
 			basis.seek(offset)
 			data = read_exact(basis, length)
 			reused += length
 		else:
-			if not n or n > length:
+			n, = SIZE.unpack(read_exact(src, SIZE.size))
+			if not 0 < n <= length:
 				sys.exit('distx: invalid transfer length')
 			data = read_exact(src, n)
-			received += n
+			received += SIZE.size + n
 			if n < length:
 				decoder = zlib.decompressobj()
 				data = decoder.decompress(data, length + 1)
@@ -98,12 +135,16 @@ def receive_blocks(src, dest, size, basis=None, verify=False):
 		received += digest.digest_size
 	return received, reused
 
-def fingerprint(stream, signatures=None, block=256 * 1024):
+def fingerprint(stream, signatures=None, size=0):
 	digest = hashlib.sha256()
-	for data in iter(lambda: stream.read(block), b''):
+	offset = 0
+	blocks = chunks(stream, size, artifact_block(size)) if signatures is not None else iter(
+		lambda: stream.read(256 * 1024), b'')
+	for data in blocks:
 		digest.update(data)
 		if signatures is not None and len(signatures) < 8192:
-			signatures.append(hashlib.sha256(data).hexdigest())
+			signatures.append([offset, hashlib.sha256(data).hexdigest()])
+			offset += len(data)
 	return digest.hexdigest()
 '''
 exec(TRANSFER)
@@ -398,7 +439,7 @@ def local_artifacts(candidates, output, cargo):
 		with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), 'rb') as f:
 			st = os.fstat(f.fileno())
 			signatures = []
-			digest = fingerprint(f, signatures, artifact_block(st.st_size))
+			digest = fingerprint(f, signatures, st.st_size)
 			known[name] = [st.st_size, bool(st.st_mode & 0o111), digest, signatures]
 			stamps[name] = (st.st_dev, st.st_ino, st.st_ctime_ns)
 	return known, stamps

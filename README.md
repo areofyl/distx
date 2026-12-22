@@ -66,15 +66,17 @@ file size, executable flag and SHA-256 digest before skipping a download.
 Cargo supplies the list of binaries after a build, so distx uses the previous
 build's paths as candidates for comparison.
 
-When output changes, distx reuses matching blocks from the local copy, even
-when whole blocks move. It downloads the remaining blocks, verifies the
-reconstructed file against the worker's SHA-256 digest, then replaces the local
-copy. With `--verbose`, transfer counts include block headers and the output
-checksum. Manifest, block signature and SSH overhead are separate.
+When an output changes, distx splits it into chunks based on their content.
+Inserting bytes near the start can shift the rest of a file. The worker can
+still find matching chunks and tell distx where to copy them from the local
+file. It sends the remaining data with optional compression. Before replacing
+the local copy, distx verifies the entire file against the worker's SHA-256
+digest.
 
-Block reuse works with compression on or off. Files up to 128 MiB use
-16 KiB blocks. Larger files use larger blocks and at most 8,192 signatures.
-An insertion that shifts the block boundaries can cause a full download.
+For small files most chunks are 1–8 KiB. The maximum chunk size grows with
+the file up to 1 MiB. The client sends SHA-256 signatures for the first
+8,192 chunks at most. Verbose transfer counts include chunk headers and the
+output checksum. They exclude signatures, the manifest and SSH overhead.
 For a small program, SSH and transfer time can easily exceed local compile time.
 
 ## Reuse a workspace worker

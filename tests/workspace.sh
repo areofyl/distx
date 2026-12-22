@@ -140,23 +140,33 @@ python3 -c 'import sys; sys.stdout.buffer.write(b"A"*16384 + b"B"*16384 + b"C"*1
 remote --output build/delta cp payload build/delta
 python3 -c 'import sys; sys.stdout.buffer.write(b"B"*16384 + b"A"*16384 + b"B"*16384 + b"tail")' > payload
 DISTX_COMPRESS=0 remote --output build/delta cp payload build/delta
-grep -q '52 bytes transferred for 49156 bytes, 49152 reused locally' "$tmp/log"
+grep -q '116 bytes transferred for 49156 bytes, 49152 reused locally' "$tmp/log"
 cmp payload build/delta
 
 # A local edit after the client advertises its blocks must not install a bad file.
 if remote --output build/delta sh -c '
-	printf X | dd of="$TEST_BASIS" bs=1 seek=16384 count=1 conv=notrunc 2>/dev/null
+	printf X | dd of="$TEST_BASIS" bs=1 seek=24576 count=1 conv=notrunc 2>/dev/null
 	printf new >> build/delta
 '; then exit 1; fi
 grep -q 'checksum mismatch' "$tmp/log"
 test "$(wc -c < build/delta)" -eq 49156
-test "$(dd if=build/delta bs=1 skip=16384 count=1 2>/dev/null)" = X
+test "$(dd if=build/delta bs=1 skip=24576 count=1 2>/dev/null)" = X
 printf short > payload
 remote --output build/delta cp payload build/delta
 cmp payload build/delta
 : > payload
 remote --output build/delta cp payload build/delta
 test ! -s build/delta
+
+# Insert eight bytes near the start. Later matching chunks are now unaligned.
+python3 -c 'import random, sys; sys.stdout.buffer.write(random.Random(42).randbytes(128 * 1024))' > payload
+remote --output build/shifted cp payload build/shifted
+printf '12345678' > "$tmp/prefix"
+cat "$tmp/prefix" payload > "$tmp/changed"
+cp "$tmp/changed" payload
+remote --output build/shifted cp payload build/shifted
+cmp payload build/shifted
+grep -Eq '1[0-9]{5} reused locally' "$tmp/log"
 
 # Cargo reports fresh binaries even on a cached rebuild.
 if command -v cargo >/dev/null && command -v rustc >/dev/null; then
