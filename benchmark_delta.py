@@ -10,7 +10,6 @@ from statistics import median
 from time import perf_counter
 
 from src import sync
-from benchmark_patch import encode_patch, expand_patch
 
 
 def replay(basis, target, executable, compress, patch_level=None):
@@ -28,28 +27,25 @@ def replay(basis, target, executable, compress, patch_level=None):
 	wire = BytesIO()
 	timings = dict(chunks=0, compression=0)
 	worker = perf_counter()
+	previous = None
+	if compress and patch_level is not None and 128 <= info.st_size <= sync.PATCH_BUDGET:
+		basis.seek(0)
+		previous = sync.verified_basis(basis, local)
 	# Mirror the worker's unchanged-output shortcut before encoding a delta.
 	if local[:2] == [len(target), executable] and sync.fingerprint(source) == digest:
 		return (0, len(target), *signature_stats), (signed - start, perf_counter() - worker, 0, 0, 0)
 	source.seek(0)
-	sent = sync.send_blocks(source, wire, len(target), compress, local, verify=True, timings=timings)
+	sent = sync.send_blocks(source, wire, len(target), compress, local, verify=True, timings=timings,
+		previous=previous, patch_level=patch_level)
 	if wire.tell() != sent:
 		sys.exit('Incorrect sender byte count')
 	wire.seek(0)
-	if patch_level is not None:
-		# Model a worker with a saved copy. Charge its read and digest check
-		# to the sender, and use the client's own file during reconstruction.
-		basis.seek(0)
-		wire = encode_patch(wire, target, basis.read(), digest, patch_level)
-		sent = len(wire.getbuffer())
 	encoded = perf_counter()
 
-	if patch_level is not None:
-		wire = expand_patch(wire, basis, len(target))
 	rebuilt = BytesIO()
-	received, reused = sync.receive_blocks(wire, rebuilt, len(target), basis, verify=True)
+	received, reused, _ = sync.receive_blocks(wire, rebuilt, len(target), basis, verify=True)
 	finished = perf_counter()
-	if received != wire.tell() or wire.read(1):
+	if received != sent or wire.read(1):
 		sys.exit('Transfer byte counts disagree')
 	if rebuilt.getbuffer() != target:
 		sys.exit('Reconstructed output differs from AFTER')
@@ -94,7 +90,7 @@ def compare_patches(basis, target, executable, runs):
 		for level in (modes if i % 2 == 0 else reversed(modes)):
 			results[level].append(replay(basis, target, executable, True, level))
 
-	print(f'Patch modes require a verified {os.fstat(basis.fileno()).st_size:,}-byte worker copy.')
+	print(f'Patch modes use a verified worker copy up to {sync.PATCH_BUDGET:,} bytes.')
 	print(f'Verified {runs} {"replay" if runs == 1 else "replays"} per mode. Timings are medians in ms.')
 	print('Mode          Delta bytes   Savings    Worker   Rebuild')
 	for level in modes:
@@ -102,7 +98,7 @@ def compare_patches(basis, target, executable, runs):
 		if level is None:
 			baseline = sent
 		savings = 100 * (1 - sent / baseline) if baseline else 0
-		label = 'Current' if level is None else f'Patch zlib {level}'
+		label = 'Chunks only' if level is None else f'Patch zlib {level}'
 		print(f'{label:<13} {sent:11,} {savings:8.2f}% {times[1]:9.2f} {times[4]:9.2f}')
 
 
@@ -138,7 +134,7 @@ def main():
 			if args.compare_patches:
 				return compare_patches(basis, target, executable, runs)
 			return compare_sizes(basis, target, executable, compress, runs)
-		results = [replay(basis, target, executable, compress) for _ in range(runs)]
+		results = [replay(basis, target, executable, compress, 6) for _ in range(runs)]
 	(sent, reused, _, _), times = summarize(results)
 
 	print(f'Verified {runs} {"run" if runs == 1 else "runs"}, compression {compression}')

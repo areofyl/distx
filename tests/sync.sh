@@ -54,9 +54,10 @@ python3 -B - <<'PY'
 from io import BytesIO
 from random import Random
 from tempfile import TemporaryFile
+import zlib
 
 from benchmark_delta import replay
-from benchmark_patch import encode_patch
+from src import sync
 
 rng = Random(1)
 old = rng.randbytes(32768)
@@ -70,7 +71,24 @@ with TemporaryFile() as basis:
 			if target.startswith(old[:77]) and target != old:
 				assert patched < current
 
-# A stale worker copy must leave the original stream untouched.
-wire = BytesIO(b'original')
-assert encode_patch(wire, old, b'stale', '0' * 64, 6).read() == b'original'
+# A stale worker copy must never be used for patches.
+assert sync.verified_basis(BytesIO(b'stale'), [5, False, '0' * 64]) is None
+
+# Reject malformed patch records before accepting a reconstructed output.
+with TemporaryFile() as basis:
+	basis.write(old)
+	basis.flush()
+	for offset, delta, error in (
+		(len(old), bytes(128), 'invalid patch reference'),
+		(0, bytes(129), 'invalid compressed block'),
+		(0, bytes(128), 'checksum mismatch'),
+	):
+		payload = sync.OFFSET.pack(offset) + zlib.compress(delta)
+		wire = sync.SIZE.pack(128) + sync.SIZE.pack(-len(payload)) + payload + bytes(32)
+		try:
+			sync.receive_blocks(BytesIO(wire), BytesIO(), 128, basis, verify=True)
+		except SystemExit as exc:
+			assert error in str(exc)
+		else:
+			raise AssertionError('invalid patch accepted')
 PY

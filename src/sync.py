@@ -23,6 +23,7 @@ import zlib
 SIZE = struct.Struct('!i')
 BLOCK = 65536
 CACHE_SLOTS = 8
+PATCH_BUDGET = 32 * 1024 * 1024
 
 # Only wrap the artifact stream when profiling. A pipe can block while the
 # other end works, so count its I/O separately from chunk processing.
@@ -82,16 +83,47 @@ def fixed_blocks(stream, size):
 		size -= len(data)
 		yield data
 
-# With a local basis, send a decoded length before each literal. A negative
-# length followed by a byte offset copies a chunk from the previous file.
-def send_blocks(src, dest, size, compress, local=None, verify=False, timings=None):
+def patch_offsets(old, data, pos, shift):
+	# Try the same position and the displacement of the last match. Sample
+	# nearby anchors to recover after an insertion or deletion inside a chunk.
+	yield pos
+	if shift:
+		yield pos + shift
+	for i in range(0, len(data) - 15, max(1, len(data) // 6)):
+		key = data[i:i + 16]
+		at = pos + i
+		if old.startswith(key, at) or (at + shift >= 0 and old.startswith(key, at + shift)):
+			continue
+		found = old.find(key, max(0, at - 16384), at + 16384)
+		if found >= 0:
+			yield found - i
+			break
+
+def patch_difference(data, base, decode=False):
+	# Fixed-width little-endian subtraction turns repeated address changes
+	# into compressible runs. Addition modulo the same width reverses it.
+	a = int.from_bytes(data, 'little')
+	b = int.from_bytes(base, 'little')
+	value = a + b if decode else a - b
+	mask = (1 << (8 * len(data))) - 1
+	return (value & mask).to_bytes(len(data), 'little')
+
+def verified_basis(stream, local):
+	data = stream.read(local[0])
+	if len(data) == local[0] and hashlib.sha256(data).hexdigest() == local[2]:
+		return data
+
+# A negative decoded length copies a previous chunk. For a positive decoded
+# length, a negative payload length marks an offset and compressed patch.
+def send_blocks(src, dest, size, compress, local=None, verify=False, timings=None,
+		previous=None, patch_level=6):
 	if timings is not None:
 		dest = TimedStream(dest)
 		compression = 0
 		start = perf_counter()
 	indices = {sig: pos for pos, sig in local[3]} if local else {}
 	digest = hashlib.sha256() if verify else None
-	sent = 0
+	sent = pos = shift = 0
 	blocks = chunks(src, size, artifact_block(local[0])) if local else fixed_blocks(src, size)
 	for data in blocks:
 		if digest:
@@ -102,21 +134,35 @@ def send_blocks(src, dest, size, compress, local=None, verify=False, timings=Non
 				dest.write(SIZE.pack(-len(data)))
 				dest.write(OFFSET.pack(offset))
 				sent += SIZE.size + OFFSET.size
+				shift = offset - pos
+				pos += len(data)
 				continue
 			dest.write(SIZE.pack(len(data)))
 			sent += SIZE.size
 		payload = data
+		patched = False
 		if compress and len(data) >= 128:
 			if timings is not None:
 				begin = perf_counter()
 			payload = zlib.compress(data, 1)
+			if len(payload) >= len(data):
+				payload = data
+			if previous is not None:
+				for offset in patch_offsets(previous, data, pos, shift):
+					if offset < 0 or offset + len(data) > len(previous):
+						continue
+					delta = patch_difference(data, previous[offset:offset + len(data)])
+					patch = zlib.compress(delta, patch_level)
+					if OFFSET.size + len(patch) < len(payload):
+						payload = OFFSET.pack(offset) + patch
+						shift = offset - pos
+						patched = True
 			if timings is not None:
 				compression += perf_counter() - begin
-		if len(payload) >= len(data):
-			payload = data
-		dest.write(SIZE.pack(len(payload)))
+		dest.write(SIZE.pack(-len(payload) if patched else len(payload)))
 		dest.write(payload)
 		sent += SIZE.size + len(payload)
+		pos += len(data)
 	if digest:
 		dest.write(digest.digest())
 		sent += digest.digest_size
@@ -131,7 +177,7 @@ def receive_blocks(src, dest, size, basis=None, verify=False):
 	old_size = os.fstat(basis.fileno()).st_size if basis else 0
 	limit = artifact_block(old_size) if basis else BLOCK
 	digest = hashlib.sha256() if verify else None
-	received = reused = 0
+	received = reused = patched = 0
 	while size:
 		length = min(size, limit)
 		if basis:
@@ -150,6 +196,15 @@ def receive_blocks(src, dest, size, basis=None, verify=False):
 			reused += length
 		else:
 			n, = SIZE.unpack(read_exact(src, SIZE.size))
+			is_patch = n < 0
+			if is_patch:
+				if not basis or not verify or not OFFSET.size < -n < length:
+					sys.exit('distx: invalid patch length')
+				offset, = OFFSET.unpack(read_exact(src, OFFSET.size))
+				if offset + length > old_size:
+					sys.exit('distx: invalid patch reference')
+				n = -n - OFFSET.size
+				received += OFFSET.size
 			if not 0 < n <= length:
 				sys.exit('distx: invalid transfer length')
 			data = read_exact(src, n)
@@ -159,6 +214,10 @@ def receive_blocks(src, dest, size, basis=None, verify=False):
 				data = decoder.decompress(data, length + 1)
 				if len(data) != length or not decoder.eof or decoder.unused_data:
 					sys.exit('distx: invalid compressed block')
+			if is_patch:
+				basis.seek(offset)
+				data = patch_difference(data, read_exact(basis, length), decode=True)
+				patched += length
 		if digest:
 			digest.update(data)
 		dest.write(data)
@@ -167,7 +226,7 @@ def receive_blocks(src, dest, size, basis=None, verify=False):
 		if read_exact(src, digest.digest_size) != digest.digest():
 			sys.exit('distx: reconstructed output checksum mismatch')
 		received += digest.digest_size
-	return received, reused
+	return received, reused, patched
 
 def fingerprint(stream, signatures=None, size=0):
 	digest = hashlib.sha256()
@@ -245,7 +304,7 @@ def request(line, stack):
 		return [st.st_ino, st.st_size, st.st_ctime_ns, st.st_mtime_ns, st.st_mode]
 
 	key, files, command, output, cargo, compress, version, local_outputs, profile = json.loads(line)
-	timings = dict(check=0, chunks=0, compression=0) if profile else None
+	timings = dict(snapshot=0, check=0, chunks=0, compression=0) if profile else None
 	if persistent and version != sys.argv[1]:
 		sys.exit('distx: workspace worker changed. Disconnect and reconnect to update it.')
 	if len(key) != 64 or any(c not in '0123456789abcdef' for c in key):
@@ -335,6 +394,31 @@ def request(line, stack):
 			os.replace(saved, manifest)
 	if persistent:
 		manifest_cache = (key, digest, stamp(manifest), files, current)
+	# The build may truncate the old output in place. Keep verified bytes
+	# only for this request, with one shared limit across all Cargo outputs.
+	previous = {}
+	if compress and local_outputs:
+		if profile:
+			start = perf_counter()
+		remaining = PATCH_BUDGET
+		for name, local in local_outputs.items():
+			if not 128 <= local[0] <= remaining:
+				continue
+			try:
+				path = destination(name)
+				info = stamp(path)
+				if not info or info[1] != local[0]:
+					continue
+				fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+				with os.fdopen(fd, 'rb') as f:
+					data = verified_basis(f, local)
+			except OSError:
+				continue
+			if data is not None:
+				previous[name] = data
+				remaining -= len(data)
+		if profile:
+			timings['snapshot'] = perf_counter() - start
 	print('READY', flush=True)
 	command_input = subprocess.DEVNULL if inline else None
 	if persistent and not inline:
@@ -427,7 +511,8 @@ def request(line, stack):
 						continue
 					f.seek(0)
 				print(json.dumps(['file', name, size, executable]), flush=True)
-				send_blocks(f, sys.stdout.buffer, size, compress, local, verify=True, timings=timings)
+				send_blocks(f, sys.stdout.buffer, size, compress, local, verify=True, timings=timings,
+					previous=previous.get(name))
 			if stamp(path) != info:
 				sys.exit('distx: output changed during transfer: ' + name)
 		return 0
@@ -654,14 +739,16 @@ def receive_outputs(proc, output, verbose, stamps, client, cache, profile):
 					if name in stamps:
 						basis = os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), 'rb')
 					with basis as old:
-						received, reused = receive_blocks(source, tmp, size, old, verify=True)
-					stats[path] = (received, size, reused)
+						received, reused, patched = receive_blocks(source, tmp, size, old, verify=True)
+					stats[path] = (received, size, reused, patched)
 					os.fchmod(tmp.fileno(), 0o700 if executable else 0o600)
 				if profile:
 					reconstruction += perf_counter() - start
 			elif kind == 'done':
 				status, digests, timings = args
 				if output_start is not None and (pending or unchanged):
+					if timings['snapshot']:
+						report_time('Worker snapshot (included in sync)', timings['snapshot'])
 					# Worker and client timings overlap during a streamed download.
 					report_time('Output retrieval (wall)', perf_counter() - output_start)
 					report_time('  Worker output check', timings['check'])
@@ -695,7 +782,9 @@ def receive_outputs(proc, output, verbose, stamps, client, cache, profile):
 		for path, tmp in pending.items():
 			os.replace(tmp, path)
 			if verbose:
-				received, size, reused = stats[path]
+				received, size, reused, patched = stats[path]
+				if patched:
+					print(f'[distx] Patched {patched} bytes of {path}', file=sys.stderr)
 				print(f'[distx] Retrieved {path} ({received} bytes transferred for {size} bytes, '
 					f'{reused} reused locally)', file=sys.stderr)
 		return 0

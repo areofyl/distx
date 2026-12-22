@@ -302,6 +302,29 @@ remote --output build/shifted cp payload build/shifted
 cmp payload build/shifted
 grep -Eq '1[0-9]{5} reused locally' "$tmp/log"
 
+# The old remote output must survive an in-place rewrite as a patch basis.
+printf 'first' | dd of=payload bs=1 seek=200 conv=notrunc 2>/dev/null
+DISTX_COMPRESS=1 remote --profile --output build/shifted sh -c 'cat payload > build/shifted'
+grep -Eq 'Patched [1-9][0-9]* bytes of build/shifted' "$tmp/log"
+grep -q 'Worker snapshot' "$tmp/log"
+cmp payload build/shifted
+
+# Missing, stale and disabled bases must still return verified literal chunks.
+for reason in missing stale disabled; do
+	case "$reason" in
+		missing) remote --sync rm build/shifted ;;
+		stale) remote --sync sh -c 'printf stale | dd of=build/shifted bs=1 conv=notrunc 2>/dev/null' ;;
+	esac
+	printf '%s' "$reason" | dd of=payload bs=1 seek=200 conv=notrunc 2>/dev/null
+	if [ "$reason" = disabled ]; then
+		DISTX_COMPRESS=0 remote --output build/shifted cp payload build/shifted
+	else
+		DISTX_COMPRESS=1 remote --output build/shifted cp payload build/shifted
+	fi
+	if grep -q 'Patched ' "$tmp/log"; then exit 1; fi
+	cmp payload build/shifted
+done
+
 # Cargo reports fresh binaries even on a cached rebuild.
 if command -v cargo >/dev/null && command -v rustc >/dev/null; then
 	mkdir src
