@@ -16,7 +16,7 @@
 #include <unistd.h>
 
 static int usage(const char *program) {
-	fprintf(stderr, "Usage: %s run [--verbose] [--profile] [--sync|--no-sync] [--output <path>] [--host <host>] <command> [args...]\n", program);
+	fprintf(stderr, "Usage: %s run [--verbose] [--profile] [--sync|--no-sync] [--output <path>|--reuse-output <path>] [--host <host>] <command> [args...]\n", program);
 	fprintf(stderr, "       %s connect|disconnect <host>\n", program);
 	fprintf(stderr, "       %s exec <host> <command> [args...]\n", program);
 	fprintf(stderr, "       %s ping <host> [-c count]\n", program);
@@ -27,7 +27,7 @@ static int usage(const char *program) {
 
 int main(int argc, char *argv[]) {
 	if (argc == 2 && strcmp(argv[1], "--help") == 0) {
-		puts("Usage: distx run [--verbose] [--profile] [--sync|--no-sync] [--output <path>] [--host <host>] <command> [args...]\n"
+		puts("Usage: distx run [--verbose] [--profile] [--sync|--no-sync] [--output <path>|--reuse-output <path>] [--host <host>] <command> [args...]\n"
 			"       distx connect|disconnect <host>\n"
 			"       distx exec <host> <command> [args...]\n"
 			"       distx ping <host> [-c count]\n"
@@ -46,6 +46,10 @@ int main(int argc, char *argv[]) {
 			"  --sync         Sync the current directory before any remote command\n"
 			"  --no-sync      Run remotely without synchronizing the workspace\n"
 			"  --output <path>  Sync and return one workspace-relative file after success\n"
+			"  --reuse-output <path>  Like --output, but a connected worker may skip a repeated build\n"
+			"                 Use only for deterministic outputs controlled by the command and synced files.\n"
+			"                 Use --output when external dependencies or the toolchain can change.\n"
+			"                 A hit skips all side effects and does not replay stdout or stderr.\n"
 			"  --verbose      Print the selected host to stderr\n"
 			"  --profile      Print stage timings to stderr, including workspace transfers\n"
 			"  --help         Show help\n"
@@ -108,7 +112,7 @@ int main(int argc, char *argv[]) {
 	if (argc < 3 || strcmp(argv[1], "run") != 0)
 		return usage(argv[0]);
 
-	bool verbose = false;
+	bool verbose = false, reuse = false;
 	enum sync_mode sync = SYNC_AUTO;
 	char *host = NULL;
 	char *output = NULL;
@@ -121,9 +125,10 @@ int main(int argc, char *argv[]) {
 			if (sync != SYNC_AUTO)
 				return usage(argv[0]);
 			sync = !strcmp(argv[i++], "--sync") ? SYNC_ON : SYNC_OFF;
-		} else if (!strcmp(argv[i], "--output")) {
+		} else if (!strcmp(argv[i], "--output") || !strcmp(argv[i], "--reuse-output")) {
 			if (output || i + 1 >= argc || !argv[i + 1][0] || argv[i + 1][0] == '-')
 				return usage(argv[0]);
+			reuse = !strcmp(argv[i], "--reuse-output");
 			output = argv[i + 1];
 			i += 2;
 		} else if (strcmp(argv[i], "--profile") == 0) {
@@ -141,5 +146,5 @@ int main(int argc, char *argv[]) {
 	if (i == argc || (output && sync == SYNC_OFF))
 		return usage(argv[0]);
 
-	return run_job(host, &argv[i], argc - i, verbose, sync, output);
+	return run_job(host, &argv[i], argc - i, verbose, sync, output, reuse);
 }

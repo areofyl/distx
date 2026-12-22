@@ -308,7 +308,7 @@ def remember_signatures(outputs):
 		return list(signature_cache)
 
 def request(line, stack):
-	global manifest_cache
+	global manifest_cache, last_result
 	def destination(name, create=False):
 		parts = name.split('/')
 		if any(part in ('', '.', '..') for part in parts):
@@ -331,7 +331,15 @@ def request(line, stack):
 			return None
 		return [st.st_ino, st.st_size, st.st_ctime_ns, st.st_mtime_ns, st.st_mode]
 
-	key, files, command, output, cargo, compress, version, local_outputs, profile = json.loads(line)
+	def matches_result(name, expected, local):
+		path = destination(name)
+		info = stamp(path)
+		if not info or info != expected or local[:2] != [info[1], bool(info[4] & 0o111)]:
+			return False
+		with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), 'rb') as f:
+			return fingerprint(f) == local[2] and stamp(path) == info
+
+	key, files, command, output, cargo, compress, version, local_outputs, profile, reuse = json.loads(line)
 	timings = dict(snapshot=0, check=0, chunks=0, compression=0) if profile else None
 	if persistent and version != sys.argv[1]:
 		sys.exit('distx: workspace worker changed. Disconnect and reconnect to update it.')
@@ -449,6 +457,18 @@ def request(line, stack):
 			os.replace(saved, manifest)
 	if persistent:
 		manifest_cache = (key, digest, stamp(manifest), files, current)
+	# Only the immediately preceding successful request can be reused. The
+	# caller promises that the command and synced files cover its inputs.
+	result_key = None
+	if reuse and persistent and inline and output:
+		result_key = (manifest_cache[:3], command, output)
+		local = local_outputs.get(output)
+		if (not needed and not removed and local and last_result and last_result[0] == result_key
+				and matches_result(output, last_result[1], local)):
+			print('READY', flush=True)
+			print(json.dumps(['reused', output]))
+			print(json.dumps(['done', 0, cache_update, timings]), flush=True)
+			return
 	# The build may truncate the old output in place. Keep verified bytes
 	# only for this request, with one shared limit across all Cargo outputs.
 	previous = {}
@@ -510,7 +530,9 @@ def request(line, stack):
 		else:
 			relay(b'distx: skipping binary outside target/. Use --output for a custom path.\n', 'stderr')
 
+	result = None
 	def build():
+		nonlocal result
 		artifacts = {output} if output else set()
 		if cargo:
 			command.insert(2, '--message-format=json-render-diagnostics')
@@ -551,6 +573,8 @@ def request(line, stack):
 			info = stamp(path)
 			if not info:
 				sys.exit('distx: missing or unsafe output: ' + name)
+			if result_key is not None:
+				result = (result_key, info)
 			with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), 'rb') as f:
 				size = info[1]
 				executable = bool(info[4] & 0o111)
@@ -577,9 +601,11 @@ def request(line, stack):
 	except OSError as e:
 		relay((f'distx: {e}\n').encode(), 'stderr')
 		status = 127 if isinstance(e, FileNotFoundError) else 126
+	last_result = result if status == 0 else None
 	print(json.dumps(['done', status, cache_update, timings]), flush=True)
 
 manifest_cache = None
+last_result = None
 signature_cache = {}
 source = sys.stdin.buffer
 persistent = len(sys.argv) > 1
@@ -774,10 +800,12 @@ def receive_outputs(proc, output, verbose, stamps, client, cache, profile):
 			elif kind in ('stdout', 'stderr'):
 				stream = sys.stdout if kind == 'stdout' else sys.stderr
 				copy_record(proc.stdout, stream.buffer, *args)
-			elif kind == 'unchanged':
+			elif kind in ('unchanged', 'reused'):
 				name, = args
 				if name not in stamps:
 					sys.exit('distx: unexpected unchanged output')
+				if kind == 'reused' and (verbose or profile):
+					print(f'[distx] Reused {name} (command skipped)', file=sys.stderr)
 				unchanged.add(name)
 			elif kind == 'file':
 				if profile:
@@ -895,7 +923,12 @@ def workspace(manifest, host, flags, output, command, worker=None, client=None, 
 				sys.exit('distx: missing manifest digest')
 			snapshot = bytes.fromhex(key) + digest
 			update = cache.manifest_update(snapshot, files, payload)
-		header = [key, update, command, output, cargo, compress, version, inline, profile]
+		reuse = bool(flags & 4) and inline is not None
+		if reuse and Path(command[0]).name in ('make', 'gmake'):
+			# Explicit rebuilds always run, including combined short options.
+			if any(arg == '--always-make' or re.match(r'^-[^-]*B', arg) for arg in command[1:]):
+				reuse = False
+		header = [key, update, command, output, cargo, compress, version, inline, profile, reuse]
 		proc.stdin.write(json.dumps(header).encode() + b'\n')
 		if worker is not None:
 			proc.stdin.write(digest)

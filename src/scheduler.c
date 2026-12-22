@@ -21,6 +21,7 @@ struct job {
 	char **args;
 	bool verbose;
 	bool sync;
+	bool reuse;
 	char *output;
 	int count;
 	double started;
@@ -33,7 +34,7 @@ static int execute_job(char *host, const struct job *job) {
 	if (job->compile.src)
 		return compile_remote(host, job->args, job->count, &job->compile);
 	double start = profiling() ? now_ms() : 0;
-	int status = job->sync ? run_workspace(host, job->args, job->verbose, job->output) :
+	int status = job->sync ? run_workspace(host, job->args, job->verbose, job->output, job->reuse) :
 		run_ssh(host, job->args, STDIN_FILENO, STDOUT_FILENO);
 	if (profiling())
 		report_time("Remote execution total", start);
@@ -240,11 +241,12 @@ static bool build_command(char *args[]) {
 	return !strcmp(tool, "go") && build;
 }
 
-int run_job(char *host, char *args[], int count, bool verbose, enum sync_mode sync, char *output) {
+int run_job(char *host, char *args[], int count, bool verbose, enum sync_mode sync, char *output, bool reuse) {
 	struct job job = {.args = args, .verbose = verbose, .count = count};
 	if (profiling())
 		job.started = now_ms();
 	job.output = output;
+	job.reuse = reuse;
 	job.sync = output || sync == SYNC_ON || (sync == SYNC_AUTO && build_command(args));
 	if (!job.sync && !can_distribute(args, count, &job.compile))
 		return run_on_host("localhost", &job);

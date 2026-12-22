@@ -384,6 +384,54 @@ if [ "${1:-}" = --connected ]; then
 	grep -q 'persistent workspace worker' "$tmp/log"
 fi
 
+# Reuse is explicit and limited to consecutive successes on the same worker.
+(
+	mkdir "$tmp/reuse"
+	cd "$tmp/reuse"
+	printf 'all:\n\t@echo ran\n\t@cat input.h > result\n' > Makefile
+	printf first > input.h
+	build_result() {
+		remote --reuse-output result make "$@" > "$tmp/result"
+		test "$(cat "$tmp/result")" = ran
+		cmp input.h result
+	}
+	build_result
+	remote --profile --reuse-output result make > "$tmp/result"
+	if [ "${1:-}" = --connected ]; then
+		test ! -s "$tmp/result"
+		grep -q 'Reused result (command skipped)' "$tmp/log"
+		if grep -q 'Remote command:' "$tmp/log"; then exit 1; fi
+	else
+		test "$(cat "$tmp/result")" = ran
+	fi
+	printf other > input.h
+	build_result
+	build_result VAR=changed
+	build_result
+	printf wrong > result
+	build_result
+	rm result
+	build_result
+	for tree in "$WORKER"/.distx/workspaces/*/tree; do
+		if test -f "$tree/input.h"; then
+			printf wrong > "$tree/result"
+			build_result
+			printf wrong > "$tree/input.h"
+			build_result
+		fi
+	done
+	build_result -sB
+	build_result -sB
+	remote --output result make > "$tmp/result"
+	test "$(cat "$tmp/result")" = ran
+	build_result
+	"$distx" run --host test-host --reuse-output result make < input.h > "$tmp/result"
+	test "$(cat "$tmp/result")" = ran
+	build_result
+	if remote --reuse-output result false; then exit 1; fi
+	build_result
+)
+
 # Failed transfers must not launch a command or follow remote directory symlinks.
 if [ "${1:-}" != --connected ]; then
 	remote --sync sh -c 'ln -s "$HOME" unsafe'

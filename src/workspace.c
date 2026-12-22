@@ -210,7 +210,7 @@ static int connected_workspace(int fd, char *args[], const char *flags, char *ou
 	return status;
 }
 
-static int process_workspace(const char *directory, char *host, char *args[], bool verbose, char *output) {
+static int process_workspace(const char *directory, char *host, char *args[], bool verbose, char *output, bool reuse) {
 	char path[PATH_MAX];
 	size_t length = strlen(directory);
 	if (length >= sizeof(path)) {
@@ -235,9 +235,9 @@ static int process_workspace(const char *directory, char *host, char *args[], bo
 		goto done;
 	}
 
-	/* Both Python entry points use the same verbose and profile bits. */
+	/* Keep these flag bits in sync with workspace() in sync.py. */
 	char flags[12];
-	snprintf(flags, sizeof(flags), "%d", (verbose ? 1 : 0) | (profiling() ? 2 : 0));
+	snprintf(flags, sizeof(flags), "%d", (verbose ? 1 : 0) | (profiling() ? 2 : 0) | (reuse ? 4 : 0));
 
 	/* Pipes and sockets can be unbounded. Keep their streaming SSH path. */
 	struct stat input;
@@ -289,10 +289,10 @@ done:
 }
 
 int preview_workspace(const char *directory) {
-	return process_workspace(directory, NULL, NULL, false, NULL);
+	return process_workspace(directory, NULL, NULL, false, NULL, false);
 }
 
-int run_workspace(char *host, char *args[], bool verbose, char *output) {
+int run_workspace(char *host, char *args[], bool verbose, char *output, bool reuse) {
 	char path[PATH_MAX];
 	struct stat cwd, home;
 	const char *dir = getenv("HOME");
@@ -306,5 +306,5 @@ int run_workspace(char *host, char *args[], bool verbose, char *output) {
 		return 1;
 	}
 
-	return process_workspace(".", host, args, verbose, output);
+	return process_workspace(".", host, args, verbose, output, reuse);
 }
