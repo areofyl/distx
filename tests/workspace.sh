@@ -78,6 +78,17 @@ if [ "${1:-}" = --connected ]; then
 	if grep -q 'Reused workspace manifest' "$tmp/log"; then exit 1; fi
 	remote make > "$tmp/result"
 	grep -q 'Reused workspace manifest' "$tmp/log"
+	# A delta based on an invalidated manifest must also retry before execution.
+	cp "$manifest" "$tmp/manifest"
+	mv "$tmp/manifest" "$manifest"
+	printf added > new
+	remote --sync sh -c 'cat new && echo run >> "$HOME/count"' > "$tmp/result"
+	test "$(cat "$tmp/result")" = added
+	test "$(wc -l < "$WORKER/count")" -eq 2
+	if grep -q 'Manifest delta' "$tmp/log"; then exit 1; fi
+	rm new
+	remote --sync sh -c 'test ! -e new'
+	grep -q 'Manifest delta: 0 updated, 1 removed' "$tmp/log"
 	remote --sync sh -c 'echo "$PPID"' > "$tmp/pid"
 	grep -q 'persistent workspace worker' "$tmp/log"
 	status=0
@@ -108,6 +119,11 @@ remote make > "$tmp/result"
 if grep -q 'Reused workspace manifest' "$tmp/log"; then exit 1; fi
 test "$(cat "$tmp/result")" = other
 grep -q '1 sent, 2 unchanged' "$tmp/log"
+if [ "${1:-}" = --connected ]; then
+	grep -q 'Manifest delta: 1 updated, 0 removed' "$tmp/log"
+else
+	if grep -q 'Manifest delta' "$tmp/log"; then exit 1; fi
+fi
 remote --sync sh -c 'test ! -e ignored && test ! -e .env && echo changed > "data file"'
 remote --sync cat 'data file' > "$tmp/result"
 if [ "${1:-}" = --connected ]; then
@@ -119,6 +135,9 @@ grep -q '1 sent, 2 unchanged' "$tmp/log"
 mv 'data file' renamed
 remote --sync sh -c 'test ! -e "data file" && test -e output && test -e renamed'
 grep -q '1 sent, 2 unchanged, 1 removed' "$tmp/log"
+if [ "${1:-}" = --connected ]; then
+	grep -q 'Manifest delta: 1 updated, 1 removed' "$tmp/log"
+fi
 printf '#!/bin/sh\ncat\nexit 23\n' > script
 chmod +x script
 status=0
