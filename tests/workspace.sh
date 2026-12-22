@@ -70,6 +70,20 @@ if grep -q 'Sync:' "$tmp/log"; then exit 1; fi
 	< "$distx" > "$tmp/result"
 cmp "$distx" 'build/my file'
 (printf done; cat "$distx") | cmp - "$tmp/result"
+# The second build must leave the local file in place without transferring it.
+ln 'build/my file' "$tmp/original"
+remote --output 'build/my file' true
+grep -q 'download skipped' "$tmp/log"
+test 'build/my file' -ef "$tmp/original"
+# A file of the right size with different contents must be repaired.
+printf 'X' | dd of='build/my file' bs=1 count=1 conv=notrunc 2>/dev/null
+remote --output 'build/my file' true
+grep -q 'Retrieved build/my file' "$tmp/log"
+cmp "$distx" 'build/my file'
+# Match executable permissions even when the bytes are identical.
+chmod +x 'build/my file'
+remote --output 'build/my file' true
+test ! -x 'build/my file'
 status=0
 remote --output 'build/my file' sh -c 'echo bad > "build/my file"; exit 37' || status=$?
 test "$status" -eq 37
@@ -89,6 +103,8 @@ if command -v cargo >/dev/null && command -v rustc >/dev/null; then
 	printf 'fn main() { println!("returned"); }\n' > src/main.rs
 	remote cargo build --offline
 	test "$(target/debug/distx-example)" = returned
+	remote cargo build --offline
+	grep -q 'Unchanged target/debug/distx-example' "$tmp/log"
 	mv target/debug/distx-example "$tmp/first"
 	remote cargo build --offline
 	cmp "$tmp/first" target/debug/distx-example

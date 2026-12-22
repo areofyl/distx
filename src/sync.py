@@ -10,7 +10,19 @@ import sys
 import tempfile
 import threading
 
-RECEIVER = r'''
+# Use the same streaming fingerprint on both machines. Workers only need Python.
+FINGERPRINT = r'''
+import hashlib
+
+def fingerprint(stream):
+	digest = hashlib.sha256()
+	for block in iter(lambda: stream.read(256 * 1024), b''):
+		digest.update(block)
+	return digest.hexdigest()
+'''
+exec(FINGERPRINT)
+
+RECEIVER = FINGERPRINT + r'''
 import fcntl
 import json
 import os
@@ -68,7 +80,14 @@ for name, info in files.items():
 	if not record or info != record[0] or stamp(destination(name)) != record[1]:
 		needed.append(name)
 removed = old.keys() - files.keys()
-print(json.dumps([needed, len(removed)]), flush=True)
+# Cargo reports output paths after compilation. Hint with previous names so
+# even interactive commands need no extra control messages on their stdin.
+cargo_paths = project / 'cargo-outputs.json'
+candidates = [output] if output else []
+if cargo and cargo_paths.exists():
+	candidates = json.loads(cargo_paths.read_bytes())
+print(json.dumps([needed, len(removed), candidates]), flush=True)
+local_outputs = json.loads(source.readline())
 
 # Receive all changes before touching the previous build tree.
 with tempfile.TemporaryDirectory(dir=project) as staging:
@@ -149,6 +168,11 @@ def build():
 		if status:
 			sys.exit(status if status > 0 else 128 - status)
 
+	if cargo and sorted(artifacts) != candidates:
+		with tempfile.NamedTemporaryFile(dir=project, mode='w', delete=False) as tmp:
+			json.dump(sorted(artifacts), tmp)
+		os.replace(tmp.name, cargo_paths)
+
 	for name in sorted(artifacts):
 		path = destination(name)
 		info = stamp(path)
@@ -156,7 +180,14 @@ def build():
 			sys.exit('distx: missing or unsafe output: ' + name)
 		with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), 'rb') as f:
 			size = info[1]
-			print(json.dumps(['file', name, size, bool(info[4] & 0o111)]), flush=True)
+			executable = bool(info[4] & 0o111)
+			local = local_outputs.get(name)
+			if local and local[:2] == [size, executable]:
+				if fingerprint(f) == local[2] and stamp(path) == info:
+					print(json.dumps(['unchanged', name]), flush=True)
+					continue
+				f.seek(0)
+			print(json.dumps(['file', name, size, executable]), flush=True)
 			while size:
 				data = f.read(min(size, 65536))
 				if not data:
@@ -242,10 +273,25 @@ def copy_record(stream, dest, size):
 		size -= len(data)
 	dest.flush()
 
-def receive_outputs(proc, output, verbose):
+def local_artifacts(candidates, output, cargo):
+	known, stamps = {}, {}
+	for name in candidates:
+		if name != output and not (cargo and name.startswith('target/')):
+			sys.exit('distx: unexpected output candidate')
+		path = output_path(name)
+		if not path.is_file():
+			continue
+		with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), 'rb') as f:
+			st = os.fstat(f.fileno())
+			known[name] = [st.st_size, bool(st.st_mode & 0o111), fingerprint(f)]
+			stamps[name] = (st.st_dev, st.st_ino, st.st_ctime_ns)
+	return known, stamps
+
+def receive_outputs(proc, output, verbose, stamps):
 	# Stage beside the destination. A failed command or SSH connection must
 	# leave the last successful build untouched.
 	pending = {}
+	unchanged = set()
 	try:
 		while True:
 			line = proc.stdout.readline()
@@ -257,6 +303,11 @@ def receive_outputs(proc, output, verbose):
 			kind, *args = json.loads(line)
 			if kind == 'stdout':
 				copy_record(proc.stdout, sys.stdout.buffer, *args)
+			elif kind == 'unchanged':
+				name, = args
+				if name not in stamps:
+					sys.exit('distx: unexpected unchanged output')
+				unchanged.add(name)
 			elif kind == 'file':
 				name, size, executable = args
 				path = output_path(name)
@@ -272,11 +323,17 @@ def receive_outputs(proc, output, verbose):
 				break
 			else:
 				sys.exit('distx: invalid build response')
-		if proc.stdout.read(1) or (output and not pending):
+		if proc.stdout.read(1) or (output and not pending and output not in unchanged):
 			sys.exit('distx: invalid build output')
 		status = proc.wait()
 		if status:
 			return status
+		for name in unchanged:
+			st = output_path(name).stat()
+			if stamps[name] != (st.st_dev, st.st_ino, st.st_ctime_ns):
+				sys.exit('distx: local output changed during build: ' + name)
+			if verbose:
+				print(f'[distx] Unchanged {name} (download skipped)', file=sys.stderr)
 		for path, tmp in pending.items():
 			os.replace(tmp, path)
 			if verbose:
@@ -311,7 +368,9 @@ def run():
 		reply = proc.stdout.readline()
 		if not reply:
 			sys.exit('distx: no workspace response. Check SSH and Python 3 on the host.')
-		needed, removed = json.loads(reply)
+		needed, removed, candidates = json.loads(reply)
+		known, stamps = local_artifacts(candidates, output, cargo)
+		proc.stdin.write(json.dumps(known).encode() + b'\n')
 		for name in needed:
 			send_file(proc.stdin, name, files[name][2], times[name])
 		proc.stdin.write(b'!')
@@ -326,7 +385,7 @@ def run():
 		proc.stdin.close()
 		threading.Thread(target=forward_input, args=(writer,), daemon=True).start()
 		if output or cargo:
-			return receive_outputs(proc, output, verbose == '1')
+			return receive_outputs(proc, output, verbose == '1', stamps)
 		while True:
 			chunk = proc.stdout.read1(65536)
 			if not chunk:

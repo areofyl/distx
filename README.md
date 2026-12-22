@@ -55,14 +55,12 @@ time "$dx" run --verbose --host "$host" --output hello cc test.c -o hello
 ```
 
 Expect one file sent on the first build, zero on the second, and one after the edit.
-The counters describe source uploads. Requested outputs download after every
-successful build, even if identical. For a small program, SSH and transfer time
-can easily exceed local compile time.
-
-In one run of this demo from Linux ARM64 to OpenBSD amd64, the first build took
-0.318 seconds, the unchanged build 0.338 seconds, and the edited build 0.366 seconds.
-The compiler ran all three times. Skipping the source upload saved no measurable
-time on this tiny file.
+The counters describe source uploads. With `--verbose`, look for
+`Unchanged hello (download skipped)` on repeat builds. distx compares the
+file size, executable flag and SHA-256 digest before skipping a download.
+Cargo supplies the list of binaries after a build, so distx uses the previous
+build's paths as candidates for comparison. New outputs download in full.
+For a small program, SSH and transfer time can easily exceed local compile time.
 
 ## Build your own project
 
