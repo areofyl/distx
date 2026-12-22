@@ -732,6 +732,17 @@ class ArtifactCache:
 def artifact_stamp(st):
 	return (st.st_dev, st.st_ino, st.st_mode, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
 
+def check_destination(name, expected):
+	path = output_path(name)
+	try:
+		current = artifact_stamp(path.lstat())
+	except FileNotFoundError:
+		current = None
+	if current is not None and expected is None:
+		sys.exit('distx: refusing to overwrite unverified local output: ' + name)
+	if current != expected:
+		sys.exit('distx: local output changed during build: ' + name)
+
 def local_fingerprint(f, name, st, cache, verbose):
 	stamp = artifact_stamp(st)
 	if cache:
@@ -802,7 +813,7 @@ def receive_outputs(proc, output, verbose, stamps, client, cache, profile):
 				copy_record(proc.stdout, stream.buffer, *args)
 			elif kind in ('unchanged', 'reused'):
 				name, = args
-				if name not in stamps:
+				if name not in stamps or name in unchanged or name in pending:
 					sys.exit('distx: unexpected unchanged output')
 				if kind == 'reused' and (verbose or profile):
 					print(f'[distx] Reused {name} (command skipped)', file=sys.stderr)
@@ -813,17 +824,20 @@ def receive_outputs(proc, output, verbose, stamps, client, cache, profile):
 				name, size, executable = args
 				path = output_path(name)
 				expected = name == output if output else path.parts[0] == 'target'
-				if path in pending or not expected:
+				if name in pending or name in unchanged or name != str(path) or not expected:
 					sys.exit('distx: unexpected output: ' + name)
 				path.parent.mkdir(parents=True, exist_ok=True)
 				with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
-					pending[path] = tmp.name
+					pending[name] = tmp.name
 					basis = nullcontext()
 					if name in stamps:
-						basis = os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), 'rb')
+						try:
+							basis = os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), 'rb')
+						except FileNotFoundError:
+							sys.exit('distx: local output changed during build: ' + name)
 					with basis as old:
 						received, reused, patched = receive_blocks(source, tmp, size, old, verify=True)
-					stats[path] = (received, size, reused, patched)
+					stats[name] = (received, size, reused, patched)
 					os.fchmod(tmp.fileno(), 0o700 if executable else 0o600)
 				if profile:
 					reconstruction += perf_counter() - start
@@ -858,19 +872,30 @@ def receive_outputs(proc, output, verbose, stamps, client, cache, profile):
 			sys.exit('distx: workspace client disconnected')
 		if output and not pending and output not in unchanged:
 			sys.exit('distx: missing build output')
+		# Validate the whole batch before publishing any Cargo binary. A path
+		# we never fingerprinted can only be created, never overwritten.
 		for name in unchanged:
-			st = output_path(name).stat()
-			if stamps[name] != artifact_stamp(st):
-				sys.exit('distx: local output changed during build: ' + name)
+			check_destination(name, stamps[name])
 			if verbose:
 				print(f'[distx] Unchanged {name} (download skipped)', file=sys.stderr)
-		for path, tmp in pending.items():
-			os.replace(tmp, path)
+		for name in pending:
+			check_destination(name, stamps.get(name))
+		for name, tmp in pending.items():
+			if name in stamps:
+				if len(pending) > 1:
+					check_destination(name, stamps[name])
+				os.replace(tmp, name)
+			else:
+				# An exclusive link also protects a file created after the check.
+				try:
+					os.link(tmp, name)
+				except FileExistsError:
+					sys.exit('distx: local output changed during build: ' + name)
 			if verbose:
-				received, size, reused, patched = stats[path]
+				received, size, reused, patched = stats[name]
 				if patched:
-					print(f'[distx] Patched {patched} bytes of {path}', file=sys.stderr)
-				print(f'[distx] Retrieved {path} ({received} bytes transferred for {size} bytes, '
+					print(f'[distx] Patched {patched} bytes of {name}', file=sys.stderr)
+				print(f'[distx] Retrieved {name} ({received} bytes transferred for {size} bytes, '
 					f'{reused} reused locally)', file=sys.stderr)
 		return 0
 	finally:
@@ -897,6 +922,7 @@ def workspace(manifest, host, flags, output, command, worker=None, client=None, 
 	if output:
 		output = str(output_path(output))
 		files.pop(output, None)
+		known, stamps = local_artifacts([output], output, False, cache, verbose)
 	cargo = (not output and Path(command[0]).name == 'cargo' and command[1:2] == ['build']
 		and not any(arg.startswith('--message-format') for arg in command))
 	key = hashlib.sha256(os.fsencode(socket.gethostname() + '\0' + os.getcwd())).hexdigest()
@@ -912,7 +938,7 @@ def workspace(manifest, host, flags, output, command, worker=None, client=None, 
 		inline = None
 		if worker is not None and output and (os.isatty(0) or os.path.samestat(
 				os.fstat(0), os.stat(os.devnull))):
-			inline, stamps = local_artifacts([output], output, cargo, cache, verbose)
+			inline = known
 		update = files
 		if worker is not None:
 			# Exclude mtimes and sort paths so only build inputs affect the digest.
@@ -947,7 +973,8 @@ def workspace(manifest, host, flags, output, command, worker=None, client=None, 
 			sys.exit(response[1])
 		needed, removed, candidates = response
 		if inline is None:
-			known, stamps = local_artifacts(candidates, output, cargo, cache, verbose)
+			if not output:
+				known, stamps = local_artifacts(candidates, output, cargo, cache, verbose)
 			proc.stdin.write(json.dumps(known).encode() + b'\n')
 		sent = 0
 		for name in needed:

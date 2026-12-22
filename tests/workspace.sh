@@ -307,6 +307,24 @@ cmp payload build/delta
 remote --output build/delta cp payload build/delta
 test ! -s build/delta
 
+# A full download can verify successfully even if it never reads the old bytes.
+# The fake worker can edit the client's file while the build is running.
+for change in edit delete create; do
+	if remote --output build/delta sh -c '
+		case "$1" in
+			delete) rm "$TEST_BASIS" ;;
+			*) printf local > "$TEST_BASIS" ;;
+		esac
+		printf downloaded > build/delta
+	' sh "$change"; then exit 1; fi
+	grep -Eq '(local output changed during build|refusing to overwrite unverified local output): build/delta' "$tmp/log"
+	if [ "$change" = delete ]; then
+		test ! -e build/delta
+	else
+		test "$(cat build/delta)" = local
+	fi
+done
+
 # Insert eight bytes near the start. Later matching chunks are now unaligned.
 python3 -c 'import random, sys; sys.stdout.buffer.write(random.Random(42).randbytes(128 * 1024))' > payload
 remote --output build/shifted cp payload build/shifted
@@ -339,6 +357,26 @@ for reason in missing stale disabled; do
 	if grep -q 'Patched ' "$tmp/log"; then exit 1; fi
 	cmp payload build/shifted
 done
+
+# Cargo may first report an output after the command. A conflict on the
+# second binary must leave the first one untouched too.
+mkdir -p target/debug
+cat > cargo <<'EOF'
+#!/bin/sh
+mkdir -p target/debug
+for name in first second; do
+	printf remote > "target/debug/$name"
+	printf '{"reason":"compiler-artifact","target":{"kind":["bin"]},"executable":"%s/target/debug/%s"}\n' "$PWD" "$name"
+done
+printf local > "${TEST_BASIS%/build/delta}/target/debug/second"
+EOF
+chmod +x cargo
+if remote --sync ./cargo build; then exit 1; fi
+grep -q 'refusing to overwrite unverified local output: target/debug/second' "$tmp/log"
+test ! -e target/debug/first
+test "$(cat target/debug/second)" = local
+test "$(ls -A target/debug)" = second
+rm cargo
 
 # Cargo reports fresh binaries even on a cached rebuild.
 if command -v cargo >/dev/null && command -v rustc >/dev/null; then
