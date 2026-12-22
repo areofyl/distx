@@ -20,19 +20,16 @@ from .transfer import BLOCK, SIZE, read_exact, send_blocks
 
 def read_manifest(fd):
 	with os.fdopen(fd, 'rb') as stream:
-		records = stream.read().split(b'\0')
-	files, times = {}, {}
-	for record in records[:-1]:
-		digest, mode, size, seconds, nanos, path = record.split(b' ', 5)
-		name = os.fsdecode(path)
-		files[name] = [digest.decode(), int(mode), int(size)]
-		times[name] = int(seconds) * 10**9 + int(nanos)
+		files = json.loads(os.fsdecode(stream.read()))
+	# Strip local-only timestamps before comparing or sending the manifest.
+	times = {name: info.pop() for name, info in files.items()}
 	return files, times
 
 def send_file(stream, name, size, mtime, compress):
 	with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW), 'rb') as f:
 		before = os.fstat(f.fileno())
-		if before.st_size != size or before.st_mtime_ns != mtime:
+		seconds, nanos = mtime
+		if before.st_size != size or before.st_mtime_ns != seconds * 10**9 + nanos:
 			sys.exit('distx: changed during scan: ' + name)
 		sent = send_blocks(f, stream, size, compress)
 		if os.fstat(f.fileno()).st_ctime_ns != before.st_ctime_ns:

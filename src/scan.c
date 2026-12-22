@@ -33,7 +33,23 @@ static bool generated_file(const char *name) {
 		!strcmp(ext, ".rlib"));
 }
 
-static int hash_file(const char *path, const char *relative, FILE *manifest) {
+/* JSON framing is local to the helper. Preserve arbitrary filename bytes
+ * for its filesystem decoder, escaping only JSON syntax and controls. */
+static void write_name(FILE *stream, const char *name) {
+	fputc('"', stream);
+	for (const unsigned char *p = (const unsigned char *)name; *p; p++) {
+		if (*p < 32)
+			fprintf(stream, "\\u%04x", (unsigned)*p);
+		else {
+			if (*p == '"' || *p == '\\')
+				fputc('\\', stream);
+			fputc(*p, stream);
+		}
+	}
+	fputc('"', stream);
+}
+
+static int hash_file(const char *path, const char *relative, FILE *manifest, bool *first) {
 	int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
 	if (fd < 0) {
 		perror(path);
@@ -87,9 +103,13 @@ static int hash_file(const char *path, const char *relative, FILE *manifest) {
 	if (!manifest)
 		return printf("%s  %s\n", hash, relative) < 0;
 
-	/* NUL terminates each record so filenames may contain whitespace. */
-	if (fprintf(manifest, "%s %d %jd %jd %ld %s%c", hash, executable, (intmax_t)st.st_size,
-		(intmax_t)st.st_mtim.tv_sec, st.st_mtim.tv_nsec, relative, 0) < 0) {
+	if (!*first)
+		fputc(',', manifest);
+	*first = false;
+	write_name(manifest, relative);
+	/* Keep timestamps separate from the three fields sent to the worker. */
+	if (fprintf(manifest, ":[\"%s\",%d,%jd,[%jd,%ld]]", hash, executable, (intmax_t)st.st_size,
+		(intmax_t)st.st_mtim.tv_sec, st.st_mtim.tv_nsec) < 0 || ferror(manifest)) {
 		perror("workspace manifest");
 		return 1;
 	}
@@ -223,6 +243,9 @@ static int hash_inputs(const char *directory, FILE *paths, FILE *ignored, FILE *
 	ssize_t next = getdelim(&skip, &skip_capacity, 0, ignored);
 	ssize_t length;
 	int status = 1;
+	bool first = true;
+	if (manifest)
+		fputc('{', manifest);
 	while ((length = getdelim(&name, &capacity, 0, paths)) >= 0) {
 		if (name[length - 1] || (size_t)length > sizeof(path) - prefix) {
 			fprintf(stderr, "distx: invalid workspace path\n");
@@ -233,11 +256,15 @@ static int hash_inputs(const char *directory, FILE *paths, FILE *ignored, FILE *
 			continue;
 		}
 		memcpy(path + prefix, name, length);
-		if (hash_file(path, name, manifest))
+		if (hash_file(path, name, manifest, &first))
 			goto done;
 	}
 	if (next >= 0 || !feof(ignored) || !feof(paths)) {
 		fprintf(stderr, "distx: incomplete workspace path filter\n");
+		goto done;
+	}
+	if (manifest && fputc('}', manifest) == EOF) {
+		perror("workspace manifest");
 		goto done;
 	}
 	status = 0;

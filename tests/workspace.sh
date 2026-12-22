@@ -132,6 +132,16 @@ fi
 test "$(cat "$tmp/result")" = other
 grep -q '1 sent, 2 unchanged' "$tmp/log"
 
+# The local manifest must preserve JSON metacharacters, controls, UTF-8
+# and names containing bytes outside UTF-8.
+odd=$(printf 'quote"\\tab\tnewline\n\303\251\377')
+printf exact > "$odd"
+remote --sync cat "$odd" > "$tmp/result"
+cmp "$odd" "$tmp/result"
+rm "$odd"
+remote --sync true
+grep -q '1 removed' "$tmp/log"
+
 # Validate every sibling even when its parent and the manifest are reused.
 mkdir -p nested/src
 printf one > nested/src/a
