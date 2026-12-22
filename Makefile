@@ -80,3 +80,8 @@ clean:
 compare: export JOBS ?= $(or $(patsubst -j%,%,$(filter -j%,$(MAKEFLAGS))),12)
 compare: distx
 	@python3 -u compare.py "$(MAKE)"
+
+# Replay two saved outputs offline, e.g. make benchmark-delta BEFORE=old AFTER=new RUNS=5
+.PHONY: benchmark-delta
+benchmark-delta:
+	@python3 -B benchmark_delta.py

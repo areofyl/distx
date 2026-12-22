@@ -885,7 +885,8 @@ def run():
 	host, flags, output, *command = sys.argv[3:]
 	return workspace(int(sys.argv[1]), host, int(flags), output, command)
 
-try:
-	sys.exit(run())
-except (OSError, ValueError, KeyError, zlib.error) as error:
-	sys.exit(f'distx: workspace sync failed: {error}')
+if __name__ == '__main__':
+	try:
+		sys.exit(run())
+	except (OSError, ValueError, KeyError, zlib.error) as error:
+		sys.exit(f'distx: workspace sync failed: {error}')

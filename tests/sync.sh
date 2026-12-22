@@ -33,3 +33,13 @@ for invalid in "$root/missing" "$root/test.c"; do
 		exit 1
 	fi
 done
+
+# Offline replay counts one 12-byte reference, an 11-byte literal and a checksum.
+dd if=/dev/zero of="$tmp/old file" bs=8192 count=1 2>/dev/null
+(cat "$tmp/old file"; printf abc) > "$tmp/new file"
+BEFORE="$tmp/old file" AFTER="$tmp/new file" RUNS=2 DISTX_COMPRESS=0 \
+	python3 -B benchmark_delta.py > "$tmp/result"
+grep -Eq '^Delta transfer +55 bytes' "$tmp/result"
+grep -Eq '^Reused locally +8,192 of 8,195 bytes' "$tmp/result"
+BEFORE="$tmp/new file" AFTER="$tmp/new file" RUNS=1 python3 -B benchmark_delta.py > "$tmp/result"
+grep -Eq '^Delta transfer +0 bytes' "$tmp/result"
