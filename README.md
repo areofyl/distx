@@ -126,8 +126,9 @@ cross-compiler on the host. In this mode distx preprocesses C locally.
 
 ## Benchmark
 
-[Compare local Make, distcc and distx on zlib](benchmarks/zlib.md). The report
-includes clean builds, one-file edits, full rebuilds and raw measurements.
+[Compare local Make, distcc and both versions of distx on zlib](benchmarks/transfers.md).
+The report includes clean builds, one-file edits, full rebuilds and file transfer
+sizes. The [original benchmark](benchmarks/zlib.md) documents the build setup.
 
 ## Share a result
 
