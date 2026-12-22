@@ -1,0 +1,57 @@
+name: CI
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Linux / ${{ matrix.compiler }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        compiler: [gcc, clang]
+    env:
+      CC: ${{ matrix.compiler }}
+      CFLAGS: -Wall -Wextra -Werror
+      DISTX_HOSTS: localhost/2
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Fetch portable BLAKE3 sources
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          repository: BLAKE3-team/BLAKE3
+          ref: 93a431c78a52d7ccf0f366f106467f5070e6075e # 1.8.5
+          path: build/BLAKE3
+          persist-credentials: false
+
+      - name: Build distx
+        run: |
+          b3=build/BLAKE3/c
+          portable="-DBLAKE3_NO_SSE2 -DBLAKE3_NO_SSE41 -DBLAKE3_NO_AVX2 -DBLAKE3_NO_AVX512 -DBLAKE3_USE_NEON=0"
+          make -j2 BLAKE3_CFLAGS="-I$b3" \
+            BLAKE3_LIBS="$portable $b3/blake3.c $b3/blake3_dispatch.c $b3/blake3_portable.c"
+
+      - name: Test C, Rust workspaces and native chunk matching
+        run: |
+          # The workspace tests change HOME, so use the toolchain binaries directly.
+          export PATH="$(dirname "$(rustup which cargo)"):$PATH"
+          cargo --version
+          rustc --version
+          make -j2 test test-chunks TEST_CC="./distx run --verbose $CC"
+
+      - name: Check installation and removal
+        run: |
+          stage=$(mktemp -d)
+          make install install-chunks DESTDIR="$stage" PREFIX=/usr CHUNK_DIR=/usr/lib/distx
+          "$stage/usr/bin/distx" --version
+          cmp build/chunks.so "$stage/usr/lib/distx/chunks.so"
+          make uninstall uninstall-chunks DESTDIR="$stage" PREFIX=/usr CHUNK_DIR=/usr/lib/distx
+          test ! -e "$stage/usr/bin/distx"
+          test ! -e "$stage/usr/lib/distx/chunks.so"
