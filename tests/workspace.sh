@@ -1,6 +1,6 @@
 #!/bin/sh
 set -eu
-unset MAKEFLAGS MAKELEVEL MFLAGS
+unset MAKEFLAGS MAKELEVEL MFLAGS DISTX_DOWNLOAD_KIB
 
 distx=$PWD/distx
 tmp=$(mktemp -d)
@@ -289,7 +289,12 @@ remote --output build/raw cp payload build/raw
 cmp payload build/raw
 grep -q 'Uploaded 65540 bytes for 65536 bytes' "$tmp/log"
 dd if=/dev/zero of=payload bs=65536 count=1 2>/dev/null
-DISTX_COMPRESS=0 remote --output build/plain cp payload build/plain
+if DISTX_DOWNLOAD_KIB=-1 remote --output build/plain cp payload build/plain; then
+	exit 1
+fi
+grep -q 'DISTX_DOWNLOAD_KIB must be' "$tmp/log"
+DISTX_DOWNLOAD_KIB=192 DISTX_COMPRESS=0 remote --profile --output build/plain cp payload build/plain
+grep -q 'Artifact download limit: 192 KiB/s' "$tmp/log"
 grep -q 'Full-file compression: off' "$tmp/log"
 grep -q 'Uploaded 65540 bytes for 65536 bytes' "$tmp/log"
 cmp payload build/plain
@@ -299,7 +304,8 @@ python3 -c 'import sys; sys.stdout.buffer.write(b"A"*16384 + b"B"*16384 + b"C"*1
 remote --output build/delta cp payload build/delta
 remote --output build/delta true
 python3 -c 'import sys; sys.stdout.buffer.write(b"B"*16384 + b"A"*16384 + b"B"*16384 + b"tail")' > payload
-DISTX_COMPRESS=0 remote --profile --output build/delta cp payload build/delta
+DISTX_DOWNLOAD_KIB=0 DISTX_COMPRESS=0 remote --profile --output build/delta cp payload build/delta
+if grep -q 'Artifact download limit' "$tmp/log"; then exit 1; fi
 grep -q 'Worker compression: 0.00 ms' "$tmp/log"
 grep -q '116 bytes transferred for 49156 bytes, 49152 reused locally' "$tmp/log"
 if [ "${1:-}" = --connected ]; then

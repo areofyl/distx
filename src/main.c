@@ -65,6 +65,7 @@ int main(int argc, char *argv[]) {
 			"  DISTX_REMOTE_CC  Preprocess locally and use this remote C compiler\n"
 			"  DISTX_COMPRESS   0 disables workspace compression (on by default)\n"
 			"                 1 also enables zstd for per-file C compilation\n"
+			"  DISTX_DOWNLOAD_KIB  Limit workspace artifact downloads in KiB/s (0 is unlimited)\n"
 			"  DISTX_HOST     Default host unless --host is given\n"
 			"  DISTX_HOSTS    Use available host[/slots] entries (default 1 per host)\n"
 			"                 Example: DISTX_HOSTS=\"localhost/4 foo/8\"");

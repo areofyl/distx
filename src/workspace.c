@@ -168,6 +168,11 @@ int run_workspace(char *host, char *args[], bool verbose, char *output, bool reu
 	char path[PATH_MAX];
 	struct stat cwd, home;
 	const char *dir = getenv("HOME");
+	const char *limit = getenv("DISTX_DOWNLOAD_KIB");
+	if (limit && (!*limit || strlen(limit) > 9 || limit[strspn(limit, "0123456789")])) {
+		fprintf(stderr, "distx: DISTX_DOWNLOAD_KIB must be an integer from 0 to 999999999\n");
+		return 1;
+	}
 	if (stat(".", &cwd) < 0 || !getcwd(path, sizeof(path))) {
 		perror("workspace");
 		return 1;

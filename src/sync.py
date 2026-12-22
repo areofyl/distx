@@ -66,6 +66,9 @@ def workspace(manifest, host, flags, output, command, receiver, worker=None, cli
 		and not any(arg.startswith('--message-format') for arg in command))
 	key = hashlib.sha256(os.fsencode(socket.gethostname() + '\0' + os.getcwd())).hexdigest()
 	compress = compression_mode('zstd') if os.environ.get('DISTX_COMPRESS') != '0' else None
+	kib = int(os.environ.get('DISTX_DOWNLOAD_KIB', '0'))
+	if profile and kib:
+		print(f'[distx] Artifact download limit: {kib} KiB/s', file=sys.stderr)
 	connection = nullcontext(worker) if worker else subprocess.Popen(
 		ssh_command(host, receiver), stdin=subprocess.PIPE, stdout=subprocess.PIPE)
 	with connection as proc:
@@ -93,7 +96,7 @@ def workspace(manifest, host, flags, output, command, receiver, worker=None, cli
 			# Explicit rebuilds always run, including combined short options.
 			if any(arg == '--always-make' or re.match(r'^-[^-]*B', arg) for arg in command[1:]):
 				reuse = False
-		header = [key, update, command, output, cargo, compress, version, inline, profile, reuse]
+		header = [key, update, command, output, cargo, compress, version, inline, profile, reuse, kib]
 		proc.stdin.write(json.dumps(header).encode() + b'\n')
 		if worker is not None:
 			proc.stdin.write(digest)

@@ -78,7 +78,28 @@ from unittest.mock import patch
 import zlib
 
 from benchmarks.benchmark_delta import replay
-from src import transfer
+from src import receiver, transfer
+
+# Simulate a worker whose timer wakes every 20 ms. Keep the long-run rate
+# across writes, without accumulating credit during a one-second stall.
+clock = 10.0
+def coarse_sleep(delay):
+	global clock
+	assert 0 < delay <= 0.020
+	clock += 0.020
+
+with patch.object(receiver, 'perf_counter', lambda: clock), patch.object(receiver, 'sleep', coarse_sleep):
+	stream = BytesIO()
+	writer = receiver.PacedWriter(stream, 192)
+	block = Random(3).randbytes(96 * 1024)
+	writer.write(block)
+	writer.write(block)
+	assert abs(clock - 11.0) < 0.021
+	clock += 1
+	start = clock
+	writer.write(block + b'tail')
+	assert abs(clock - start - 0.5) < 0.021
+	assert stream.getvalue() == block * 3 + b'tail'
 
 # Either endpoint may lack the optional standard-library Zstandard codec.
 assert transfer.compression_mode(None) is None

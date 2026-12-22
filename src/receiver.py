@@ -9,11 +9,37 @@ from pathlib import Path
 import stat
 import sys
 import tempfile
-from time import perf_counter
+from time import perf_counter, sleep
 import zlib
 
 from .transfer import BLOCK, CACHE_SLOTS, PATCH_BUDGET, SIZE, fingerprint, read_exact
 from .transfer import compression_mode, receive_blocks, send_blocks, verified_basis
+
+class PacedWriter:
+	"""Space artifact writes without banking unused bandwidth during a stall."""
+	def __init__(self, stream, kib):
+		self.stream = stream
+		self.rate = kib * 1024
+		# Aim for a write every 5 ms, keeping bursts between 1 and 64 KiB.
+		self.step = min(BLOCK, max(1024, self.rate // 200))
+		self.deadline = 0
+
+	def write(self, data):
+		data = memoryview(data)
+		for start in range(0, len(data), self.step):
+			chunk = data[start:start + self.step]
+			now = perf_counter()
+			if self.deadline > now:
+				sleep(self.deadline - now)
+			elif now - self.deadline > 0.030:
+				# Tolerate coarse sleep timers, but discard credit after stalls.
+				self.deadline = now
+			self.stream.write(chunk)
+			self.flush()
+			self.deadline += len(chunk) / self.rate
+
+	def flush(self):
+		self.stream.flush()
 
 def private_dir(path):
 	path.mkdir(mode=0o700, exist_ok=True)
@@ -72,7 +98,7 @@ def request(line, stack):
 		with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), 'rb') as f:
 			return fingerprint(f) == local[2] and stamp(path) == info
 
-	key, files, command, output, cargo, compress, version, local_outputs, profile, reuse = json.loads(line)
+	key, files, command, output, cargo, compress, version, local_outputs, profile, reuse, kib = json.loads(line)
 	timings = dict(snapshot=0, check=0, chunks=0, compression=0) if profile else None
 	if persistent and version != sys.argv[1]:
 		sys.exit('distx: workspace worker changed. Disconnect and reconnect to update it.')
@@ -303,6 +329,7 @@ def request(line, stack):
 				json.dump(sorted(artifacts), tmp)
 			os.replace(tmp.name, cargo_paths)
 
+		dest = PacedWriter(sys.stdout.buffer, kib) if kib else sys.stdout.buffer
 		for name in sorted(artifacts):
 			path = destination(name)
 			info = stamp(path)
@@ -325,7 +352,7 @@ def request(line, stack):
 						continue
 					f.seek(0)
 				print(json.dumps(['file', name, size, executable]), flush=True)
-				send_blocks(f, sys.stdout.buffer, size, compress, local, verify=True, timings=timings,
+				send_blocks(f, dest, size, compress, local, verify=True, timings=timings,
 					previous=previous.get(name), flush_interval=8192)
 			if stamp(path) != info:
 				sys.exit('distx: output changed during transfer: ' + name)
