@@ -1,4 +1,5 @@
 """Embedded by the Makefile. Only the receiver runs on the SSH host."""
+from contextlib import nullcontext
 import hashlib
 import json
 import os
@@ -25,42 +26,84 @@ def read_exact(stream, size):
 		sys.exit('distx: truncated transfer')
 	return data
 
-# Each block has a known decoded length. A shorter payload is zlib-compressed.
-def send_blocks(src, dest, size, compress):
+# Bound the signature list for large binaries. Both ends derive the block
+# size from the old artifact, even if the new one grows or shrinks.
+def artifact_block(size):
+	return min(1024 * 1024, max(16384, ((size + 8191) // 8192)))
+
+# A negative length refers to a block in the old local file, indexed from 1.
+# A positive length below the decoded size denotes a zlib-compressed block.
+def send_blocks(src, dest, size, compress, local=None, verify=False):
+	block = artifact_block(local[0]) if local else BLOCK
+	indices = {sig: i for i, sig in enumerate(local[3])} if local else {}
+	digest = hashlib.sha256() if verify else None
 	sent = 0
 	while size:
-		data = read_exact(src, min(size, BLOCK))
+		data = read_exact(src, min(size, block))
 		size -= len(data)
+		if digest:
+			digest.update(data)
+		if indices:
+			index = indices.get(hashlib.sha256(data).hexdigest())
+			if index is not None:
+				dest.write(SIZE.pack(-1 - index))
+				sent += SIZE.size
+				continue
 		payload = zlib.compress(data, 1) if compress and len(data) >= 128 else data
 		if len(payload) >= len(data):
 			payload = data
 		dest.write(SIZE.pack(len(payload)))
 		dest.write(payload)
 		sent += SIZE.size + len(payload)
+	if digest:
+		dest.write(digest.digest())
+		sent += digest.digest_size
 	return sent
 
-def receive_blocks(src, dest, size):
-	received = 0
+def receive_blocks(src, dest, size, basis=None, verify=False):
+	if not isinstance(size, int) or size < 0:
+		sys.exit('distx: invalid transfer size')
+	old_size = os.fstat(basis.fileno()).st_size if basis else 0
+	block = artifact_block(old_size) if basis else BLOCK
+	digest = hashlib.sha256() if verify else None
+	received = reused = 0
 	while size:
-		length = min(size, BLOCK)
+		length = min(size, block)
 		n, = SIZE.unpack(read_exact(src, SIZE.size))
-		if n <= 0 or n > length:
-			sys.exit('distx: invalid transfer length')
-		data = read_exact(src, n)
-		if n < length:
-			decoder = zlib.decompressobj()
-			data = decoder.decompress(data, length + 1)
-			if len(data) != length or not decoder.eof or decoder.unused_data:
-				sys.exit('distx: invalid compressed block')
+		received += SIZE.size
+		if n < 0:
+			offset = (-1 - n) * block
+			if not basis or offset + length > old_size:
+				sys.exit('distx: invalid block reference')
+			basis.seek(offset)
+			data = read_exact(basis, length)
+			reused += length
+		else:
+			if not n or n > length:
+				sys.exit('distx: invalid transfer length')
+			data = read_exact(src, n)
+			received += n
+			if n < length:
+				decoder = zlib.decompressobj()
+				data = decoder.decompress(data, length + 1)
+				if len(data) != length or not decoder.eof or decoder.unused_data:
+					sys.exit('distx: invalid compressed block')
+		if digest:
+			digest.update(data)
 		dest.write(data)
 		size -= length
-		received += SIZE.size + n
-	return received
+	if digest:
+		if read_exact(src, digest.digest_size) != digest.digest():
+			sys.exit('distx: reconstructed output checksum mismatch')
+		received += digest.digest_size
+	return received, reused
 
-def fingerprint(stream):
+def fingerprint(stream, signatures=None, block=256 * 1024):
 	digest = hashlib.sha256()
-	for block in iter(lambda: stream.read(256 * 1024), b''):
-		digest.update(block)
+	for data in iter(lambda: stream.read(block), b''):
+		digest.update(data)
+		if signatures is not None and len(signatures) < 8192:
+			signatures.append(hashlib.sha256(data).hexdigest())
 	return digest.hexdigest()
 '''
 exec(TRANSFER)
@@ -226,7 +269,7 @@ def build():
 					continue
 				f.seek(0)
 			print(json.dumps(['file', name, size, executable]), flush=True)
-			send_blocks(f, sys.stdout.buffer, size, compress)
+			send_blocks(f, sys.stdout.buffer, size, compress, local, verify=True)
 		if stamp(path) != info:
 			sys.exit('distx: output changed during transfer: ' + name)
 	print(json.dumps(['done']), flush=True)
@@ -312,7 +355,9 @@ def local_artifacts(candidates, output, cargo):
 			continue
 		with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), 'rb') as f:
 			st = os.fstat(f.fileno())
-			known[name] = [st.st_size, bool(st.st_mode & 0o111), fingerprint(f)]
+			signatures = []
+			digest = fingerprint(f, signatures, artifact_block(st.st_size))
+			known[name] = [st.st_size, bool(st.st_mode & 0o111), digest, signatures]
 			stamps[name] = (st.st_dev, st.st_ino, st.st_ctime_ns)
 	return known, stamps
 
@@ -347,8 +392,12 @@ def receive_outputs(proc, output, verbose, stamps):
 				path.parent.mkdir(parents=True, exist_ok=True)
 				with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
 					pending[path] = tmp.name
-					received = receive_blocks(proc.stdout, tmp, size)
-					stats[path] = (received, size)
+					basis = nullcontext()
+					if name in stamps:
+						basis = os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), 'rb')
+					with basis as old:
+						received, reused = receive_blocks(proc.stdout, tmp, size, old, verify=True)
+					stats[path] = (received, size, reused)
 					os.fchmod(tmp.fileno(), 0o700 if executable else 0o600)
 			elif kind == 'done':
 				break
@@ -368,8 +417,9 @@ def receive_outputs(proc, output, verbose, stamps):
 		for path, tmp in pending.items():
 			os.replace(tmp, path)
 			if verbose:
-				received, size = stats[path]
-				print(f'[distx] Retrieved {path} ({received} bytes transferred for {size} bytes)', file=sys.stderr)
+				received, size, reused = stats[path]
+				print(f'[distx] Retrieved {path} ({received} bytes transferred for {size} bytes, '
+					f'{reused} reused locally)', file=sys.stderr)
 		return 0
 	finally:
 		for tmp in pending.values():

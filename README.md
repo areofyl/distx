@@ -64,7 +64,17 @@ The counters describe source uploads. With `--verbose`, look for
 `Unchanged hello (download skipped)` on repeat builds. distx compares the
 file size, executable flag and SHA-256 digest before skipping a download.
 Cargo supplies the list of binaries after a build, so distx uses the previous
-build's paths as candidates for comparison. New outputs download in full.
+build's paths as candidates for comparison.
+
+When output changes, distx reuses matching blocks from the local copy, even
+when whole blocks move. It downloads the remaining blocks, verifies the
+reconstructed file against the worker's SHA-256 digest, then replaces the local
+copy. With `--verbose`, transfer counts include block headers and the output
+checksum. Manifest, block signature and SSH overhead are separate.
+
+Block reuse works with compression on or off. Files up to 128 MiB use
+16 KiB blocks. Larger files use larger blocks and at most 8,192 signatures.
+An insertion that shifts the block boundaries can cause a full download.
 For a small program, SSH and transfer time can easily exceed local compile time.
 
 ## Build your own project
