@@ -47,3 +47,9 @@ clean:
 	$(RM) distx main.o
 	$(RM) $(TEST_OBJECTS) .distx-test/check
 	$(RM) .distx-test/bench-*.o .distx-test/bench-*.c .distx-test/benchmark
+
+# Example: DISTX_HOSTS="localhost/11 foo/1" make -j12 compare FILES=120 RUNS=3
+.PHONY: compare
+compare: export JOBS ?= $(or $(patsubst -j%,%,$(filter -j%,$(MAKEFLAGS))),12)
+compare: distx
+	@python3 -u compare.py "$(MAKE)"
