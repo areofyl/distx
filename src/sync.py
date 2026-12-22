@@ -16,7 +16,7 @@ from time import perf_counter
 import zlib
 
 from .artifacts import ArtifactCache, local_artifacts, output_path, receive_outputs, report_time
-from .transfer import BLOCK, SIZE, read_exact, send_blocks
+from .transfer import BLOCK, SIZE, compression_mode, read_exact, send_blocks
 
 def read_manifest(fd):
 	with os.fdopen(fd, 'rb') as stream:
@@ -65,7 +65,7 @@ def workspace(manifest, host, flags, output, command, receiver, worker=None, cli
 	cargo = (not output and Path(command[0]).name == 'cargo' and command[1:2] == ['build']
 		and not any(arg.startswith('--message-format') for arg in command))
 	key = hashlib.sha256(os.fsencode(socket.gethostname() + '\0' + os.getcwd())).hexdigest()
-	compress = os.environ.get('DISTX_COMPRESS') != '0'
+	compress = compression_mode('zstd') if os.environ.get('DISTX_COMPRESS') != '0' else None
 	connection = nullcontext(worker) if worker else subprocess.Popen(
 		ssh_command(host, receiver), stdin=subprocess.PIPE, stdout=subprocess.PIPE)
 	with connection as proc:
@@ -110,7 +110,12 @@ def workspace(manifest, host, flags, output, command, receiver, worker=None, cli
 			response = json.loads(proc.stdout.readline())
 		if response[0] == 'error':
 			sys.exit(response[1])
-		needed, removed, candidates = response
+		needed, removed, candidates, selected = response
+		if selected != compress and not (compress == 'zstd' and selected == 'zlib'):
+			sys.exit('distx: invalid workspace compression mode')
+		compress = selected
+		if verbose:
+			print(f'[distx] Full-file compression: {compress or "off"}', file=sys.stderr)
 		if inline is None:
 			if not output:
 				known, stamps = local_artifacts(candidates, output, cargo, cache, verbose)
@@ -157,7 +162,7 @@ def workspace(manifest, host, flags, output, command, receiver, worker=None, cli
 			writer = os.dup(proc.stdin.fileno())
 			proc.stdin.close()
 			threading.Thread(target=forward_input, args=(writer,), daemon=True).start()
-		return receive_outputs(proc, output, verbose, stamps, client, cache, profile)
+		return receive_outputs(proc, output, verbose, stamps, client, cache, profile, compress)
 
 def receive_fd(sock, allow_eof=False):
 	tag, fds, _, _ = socket.recv_fds(sock, 1, 1)

@@ -7,10 +7,22 @@ import sys
 from time import perf_counter
 import zlib
 
+try:
+	from compression import zstd
+except ImportError:
+	zstd = None
+
 SIZE = struct.Struct('!i')
 BLOCK = 65536
+ZSTD_WINDOW_LOG = 20
+ZSTD_BLOCK = 1 << ZSTD_WINDOW_LOG
 CACHE_SLOTS = 8
 PATCH_BUDGET = 32 * 1024 * 1024
+
+def compression_mode(requested):
+	if not requested:
+		return None
+	return 'zstd' if requested == 'zstd' and zstd is not None else 'zlib'
 
 # Only wrap the artifact stream when profiling. A pipe can block while the
 # other end works, so count its I/O separately from chunk processing.
@@ -69,9 +81,9 @@ def chunks(stream, size, limit):
 		yield buffer[:end]
 		buffer = buffer[end:]
 
-def fixed_blocks(stream, size):
+def fixed_blocks(stream, size, limit):
 	while size:
-		data = read_exact(stream, min(size, BLOCK))
+		data = read_exact(stream, min(size, limit))
 		size -= len(data)
 		yield data
 
@@ -151,7 +163,11 @@ def send_blocks(src, dest, size, compress, local=None, verify=False, timings=Non
 	digest = hashlib.sha256() if verify else None
 	sent = pos = shift = 0
 	next_flush = flush_interval
-	blocks = chunks(src, size, artifact_block(local[0])) if local else fixed_blocks(src, size)
+	# Larger frames let Zstandard match distant repetitions in a full file.
+	# Deltas keep the existing chunk boundaries and zlib patch format.
+	use_zstd = compress == 'zstd' and local is None
+	blocks = chunks(src, size, artifact_block(local[0])) if local else fixed_blocks(
+		src, size, ZSTD_BLOCK if use_zstd else BLOCK)
 	for data in blocks:
 		# Let SSH transmit complete records while we encode the next batch.
 		# Otherwise a small delta can sit in stdout until the final checksum.
@@ -176,7 +192,7 @@ def send_blocks(src, dest, size, compress, local=None, verify=False, timings=Non
 		if compress and len(data) >= 128:
 			if timings is not None:
 				begin = perf_counter()
-			payload = zlib.compress(data, 1)
+			payload = zstd.compress(data, level=6) if use_zstd else zlib.compress(data, 1)
 			if len(payload) >= len(data):
 				payload = data
 			if previous is not None:
@@ -203,11 +219,29 @@ def send_blocks(src, dest, size, compress, local=None, verify=False, timings=Non
 		timings['compression'] += compression
 	return sent
 
-def receive_blocks(src, dest, size, basis=None, verify=False):
+def decompress_block(data, length, use_zstd):
+	# Bound both the decoding window and the output, then require exactly
+	# one complete frame. An extra byte detects expansion past the limit.
+	if use_zstd:
+		options = {zstd.DecompressionParameter.window_log_max: ZSTD_WINDOW_LOG}
+		try:
+			decoder = zstd.ZstdDecompressor(options=options)
+			data = decoder.decompress(data, length + 1)
+		except zstd.ZstdError:
+			sys.exit('distx: invalid compressed block')
+	else:
+		decoder = zlib.decompressobj()
+		data = decoder.decompress(data, length + 1)
+	if len(data) != length or not decoder.eof or decoder.unused_data:
+		sys.exit('distx: invalid compressed block')
+	return data
+
+def receive_blocks(src, dest, size, basis=None, verify=False, codec='zlib'):
 	if not isinstance(size, int) or size < 0:
 		sys.exit('distx: invalid transfer size')
 	old_size = os.fstat(basis.fileno()).st_size if basis else 0
-	limit = artifact_block(old_size) if basis else BLOCK
+	use_zstd = codec == 'zstd' and basis is None
+	limit = artifact_block(old_size) if basis else (ZSTD_BLOCK if use_zstd else BLOCK)
 	digest = hashlib.sha256() if verify else None
 	received = reused = patched = 0
 	while size:
@@ -242,10 +276,7 @@ def receive_blocks(src, dest, size, basis=None, verify=False):
 			data = read_exact(src, n)
 			received += SIZE.size + n
 			if n < length:
-				decoder = zlib.decompressobj()
-				data = decoder.decompress(data, length + 1)
-				if len(data) != length or not decoder.eof or decoder.unused_data:
-					sys.exit('distx: invalid compressed block')
+				data = decompress_block(data, length, use_zstd)
 			if is_patch:
 				basis.seek(offset)
 				data = patch_difference(data, read_exact(basis, length), decode=True)

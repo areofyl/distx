@@ -276,6 +276,11 @@ if grep -q 'Remote command:' "$tmp/log"; then exit 1; fi
 dd if=/dev/zero of=payload bs=65536 count=2 2>/dev/null
 printf 'tail' >> payload
 DISTX_COMPRESS=1 remote --output build/packed cp payload build/packed
+if python3 -I -c 'from compression import zstd' 2>/dev/null; then
+	grep -q 'Full-file compression: zstd' "$tmp/log"
+else
+	grep -q 'Full-file compression: zlib' "$tmp/log"
+fi
 cmp payload build/packed
 grep -Eq 'Uploaded [0-9]{1,4} bytes for 131076 bytes' "$tmp/log"
 grep -Eq 'Retrieved build/packed \([0-9]{1,4} bytes transferred' "$tmp/log"
@@ -285,6 +290,7 @@ cmp payload build/raw
 grep -q 'Uploaded 65540 bytes for 65536 bytes' "$tmp/log"
 dd if=/dev/zero of=payload bs=65536 count=1 2>/dev/null
 DISTX_COMPRESS=0 remote --output build/plain cp payload build/plain
+grep -q 'Full-file compression: off' "$tmp/log"
 grep -q 'Uploaded 65540 bytes for 65536 bytes' "$tmp/log"
 cmp payload build/plain
 

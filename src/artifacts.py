@@ -131,7 +131,7 @@ def local_artifacts(candidates, output, cargo, cache, verbose):
 def report_time(label, seconds):
 	print(f'[distx] {label}: {seconds * 1000:.2f} ms', file=sys.stderr)
 
-def receive_outputs(proc, output, verbose, stamps, client, cache, profile):
+def receive_outputs(proc, output, verbose, stamps, client, cache, profile, codec):
 	# Stage beside the destination. A failed command or SSH connection must
 	# leave the last successful build untouched.
 	pending = {}
@@ -179,7 +179,7 @@ def receive_outputs(proc, output, verbose, stamps, client, cache, profile):
 						except FileNotFoundError:
 							sys.exit('distx: local output changed during build: ' + name)
 					with basis as old:
-						received, reused, patched = receive_blocks(source, tmp, size, old, verify=True)
+						received, reused, patched = receive_blocks(source, tmp, size, old, verify=True, codec=codec)
 					stats[name] = (received, size, reused, patched)
 					os.fchmod(tmp.fileno(), 0o700 if executable else 0o600)
 				if profile:

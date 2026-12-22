@@ -128,9 +128,10 @@ def main():
 
 	target = after.read_bytes()
 	executable = bool(after.stat().st_mode & 0o111)
-	full = transfer.send_blocks(BytesIO(target), BytesIO(), len(target), compress, verify=True)
+	codec = transfer.compression_mode('zstd') if compress else None
+	full = transfer.send_blocks(BytesIO(target), BytesIO(), len(target), codec, verify=True)
 	print(f'{before} -> {after}')
-	compression = 'on' if compress else 'off'
+	compression = codec or 'off'
 	with before.open('rb') as basis:
 		if args.compare_sizes or args.compare_patches:
 			print(f'Full transfer    {full:>12,} bytes (compression {compression})')
@@ -140,7 +141,7 @@ def main():
 		results = [replay(basis, target, executable, compress, 6) for _ in range(runs)]
 	(sent, reused, _, _), times = summarize(results)
 
-	print(f'Verified {runs} {"run" if runs == 1 else "runs"}, compression {compression}')
+	print(f'Verified {runs} {"run" if runs == 1 else "runs"}, full-file compression {compression}')
 	print(f'Full transfer    {full:>12,} bytes')
 	difference = 100 * (sent / full - 1)
 	print(f'Delta transfer   {sent:>12,} bytes ({difference:+.2f}% vs full)')

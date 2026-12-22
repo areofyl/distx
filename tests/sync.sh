@@ -74,10 +74,38 @@ python3 -B - <<'PY'
 from io import BufferedWriter, BytesIO
 from random import Random
 from tempfile import TemporaryFile
+from unittest.mock import patch
 import zlib
 
 from benchmarks.benchmark_delta import replay
 from src import transfer
+
+# Either endpoint may lack the optional standard-library Zstandard codec.
+assert transfer.compression_mode(None) is None
+assert transfer.compression_mode('zlib') == 'zlib'
+with patch.object(transfer, 'zstd', None):
+	assert transfer.compression_mode('zstd') == 'zlib'
+data = Random(1).randbytes(100000) * 11 + b'tail'
+sizes = {}
+for codec in (None, 'zlib', transfer.compression_mode('zstd')):
+	wire, result = BytesIO(), BytesIO()
+	sizes[codec] = transfer.send_blocks(BytesIO(data), wire, len(data), codec, verify=True)
+	wire.seek(0)
+	counts = transfer.receive_blocks(wire, result, len(data), verify=True, codec=codec)
+	assert counts == (sizes[codec], 0, 0) and result.getvalue() == data and not wire.read()
+
+if transfer.zstd is not None:
+	assert sizes['zstd'] < sizes['zlib'] // 2
+	frame = transfer.zstd.compress(bytes(4096))
+	for payload, length in ((frame[:-1], 4096), (frame + b'x', 4096), (frame, 4095),
+			(frame, 4097), (b'not a frame', 4096)):
+		wire = BytesIO(transfer.SIZE.pack(len(payload)) + payload)
+		try:
+			transfer.receive_blocks(wire, BytesIO(), length, codec='zstd')
+		except SystemExit as exc:
+			assert 'invalid compressed block' in str(exc)
+		else:
+			raise AssertionError('invalid Zstandard frame accepted')
 
 # A large stdout buffer must release compressed records before the worker
 # finishes encoding. The checksum and wire format must stay byte-identical.

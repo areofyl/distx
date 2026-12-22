@@ -13,7 +13,7 @@ from time import perf_counter
 import zlib
 
 from .transfer import BLOCK, CACHE_SLOTS, PATCH_BUDGET, SIZE, fingerprint, read_exact
-from .transfer import receive_blocks, send_blocks, verified_basis
+from .transfer import compression_mode, receive_blocks, send_blocks, verified_basis
 
 def private_dir(path):
 	path.mkdir(mode=0o700, exist_ok=True)
@@ -148,7 +148,9 @@ def request(line, stack):
 	candidates = [output] if output else []
 	if cargo and cargo_paths.exists():
 		candidates = json.loads(cargo_paths.read_bytes())
-	print(json.dumps([needed, len(removed), candidates]), flush=True)
+	# Agree on the full-file codec in the existing sync handshake.
+	compress = compression_mode(compress)
+	print(json.dumps([needed, len(removed), candidates, compress]), flush=True)
 	# An inline output map (even an empty one) also promises empty stdin.
 	# With no uploads the worker can start without another client message.
 	inline = local_outputs is not None
@@ -161,7 +163,7 @@ def request(line, stack):
 		for index, name in enumerate(needed):
 			_, executable, remaining = files[name]
 			with open(Path(staging) / str(index), 'wb') as tmp:
-				receive_blocks(source, tmp, remaining)
+				receive_blocks(source, tmp, remaining, codec=compress)
 				os.fchmod(tmp.fileno(), 0o700 if executable else 0o600)
 		if (needed or not inline) and source.read(1) != b'!':
 			sys.exit("distx: incomplete workspace transfer")
