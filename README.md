@@ -109,6 +109,11 @@ DISTX_HOSTS="localhost/4 builder/8" make -j12 CC="distx run cc"
 For a different target architecture, set `DISTX_REMOTE_CC` to a suitable
 cross-compiler on the host. In this mode distx preprocesses C locally.
 
+## Benchmark
+
+[Compare local Make, distcc and distx on zlib](benchmarks/zlib.md). The report
+includes clean builds, one-file edits, full rebuilds and raw measurements.
+
 ## Share a result
 
 Try a real project and compare local and remote wall times for a clean build
