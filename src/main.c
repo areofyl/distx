@@ -59,7 +59,8 @@ int main(int argc, char *argv[]) {
 			"  make -j12 CC=\"distx run cc\"  Distribute C compilations and link locally\n"
 			"\nEnvironment:\n"
 			"  DISTX_REMOTE_CC  Preprocess locally and use this remote C compiler\n"
-			"  DISTX_COMPRESS   Set to 1 to compress remote C transfers with zstd\n"
+			"  DISTX_COMPRESS   0 disables workspace compression (on by default)\n"
+			"                 1 also enables zstd for per-file C compilation\n"
 			"  DISTX_HOST     Default host unless --host is given\n"
 			"  DISTX_HOSTS    Use available host[/slots] entries (default 1 per host)\n"
 			"                 Example: DISTX_HOSTS=\"localhost/4 foo/8\"");

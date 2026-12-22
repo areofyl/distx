@@ -55,6 +55,11 @@ time "$dx" run --verbose --host "$host" --output hello cc test.c -o hello
 ```
 
 Expect one file sent on the first build, zero on the second, and one after the edit.
+Workspace uploads and downloads use zlib compression by default. Each block
+travels uncompressed if compression would make it larger. Set
+`DISTX_COMPRESS=0` to disable workspace compression. The separate per-file C
+mode still uses `DISTX_COMPRESS=1` to opt into zstd.
+
 The counters describe source uploads. With `--verbose`, look for
 `Unchanged hello (download skipped)` on repeat builds. distx compares the
 file size, executable flag and SHA-256 digest before skipping a download.

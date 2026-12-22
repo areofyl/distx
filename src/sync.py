@@ -10,9 +10,52 @@ import sys
 import tempfile
 import threading
 
-# Use the same streaming fingerprint on both machines. Workers only need Python.
-FINGERPRINT = r'''
+# Shared by the embedded SSH receiver and client.
+TRANSFER = r'''
 import hashlib
+import struct
+import zlib
+
+SIZE = struct.Struct('!i')
+BLOCK = 65536
+
+def read_exact(stream, size):
+	data = stream.read(size)
+	if len(data) != size:
+		sys.exit('distx: truncated transfer')
+	return data
+
+# Each block has a known decoded length. A shorter payload is zlib-compressed.
+def send_blocks(src, dest, size, compress):
+	sent = 0
+	while size:
+		data = read_exact(src, min(size, BLOCK))
+		size -= len(data)
+		payload = zlib.compress(data, 1) if compress and len(data) >= 128 else data
+		if len(payload) >= len(data):
+			payload = data
+		dest.write(SIZE.pack(len(payload)))
+		dest.write(payload)
+		sent += SIZE.size + len(payload)
+	return sent
+
+def receive_blocks(src, dest, size):
+	received = 0
+	while size:
+		length = min(size, BLOCK)
+		n, = SIZE.unpack(read_exact(src, SIZE.size))
+		if n <= 0 or n > length:
+			sys.exit('distx: invalid transfer length')
+		data = read_exact(src, n)
+		if n < length:
+			decoder = zlib.decompressobj()
+			data = decoder.decompress(data, length + 1)
+			if len(data) != length or not decoder.eof or decoder.unused_data:
+				sys.exit('distx: invalid compressed block')
+		dest.write(data)
+		size -= length
+		received += SIZE.size + n
+	return received
 
 def fingerprint(stream):
 	digest = hashlib.sha256()
@@ -20,9 +63,9 @@ def fingerprint(stream):
 		digest.update(block)
 	return digest.hexdigest()
 '''
-exec(FINGERPRINT)
+exec(TRANSFER)
 
-RECEIVER = FINGERPRINT + r'''
+RECEIVER = TRANSFER + r'''
 import fcntl
 import json
 import os
@@ -61,7 +104,7 @@ def stamp(path):
 	return [st.st_ino, st.st_size, st.st_ctime_ns, st.st_mtime_ns, st.st_mode]
 
 source = sys.stdin.buffer
-key, files, command, output, cargo = json.loads(source.readline())
+key, files, command, output, cargo, compress = json.loads(source.readline())
 if len(key) != 64 or any(c not in '0123456789abcdef' for c in key):
 	sys.exit("distx: invalid workspace key")
 base = private_dir(Path.home() / '.distx')
@@ -94,12 +137,7 @@ with tempfile.TemporaryDirectory(dir=project) as staging:
 	for index, name in enumerate(needed):
 		_, executable, remaining = files[name]
 		with open(Path(staging) / str(index), 'wb') as tmp:
-			while remaining:
-				data = source.read(min(remaining, 65536))
-				if not data:
-					sys.exit("distx: incomplete file transfer")
-				tmp.write(data)
-				remaining -= len(data)
+			receive_blocks(source, tmp, remaining)
 			os.fchmod(tmp.fileno(), 0o700 if executable else 0o600)
 	if source.read(1) != b'!':
 		sys.exit("distx: incomplete workspace transfer")
@@ -188,12 +226,7 @@ def build():
 					continue
 				f.seek(0)
 			print(json.dumps(['file', name, size, executable]), flush=True)
-			while size:
-				data = f.read(min(size, 65536))
-				if not data:
-					sys.exit('distx: truncated output: ' + name)
-				sys.stdout.buffer.write(data)
-				size -= len(data)
+			send_blocks(f, sys.stdout.buffer, size, compress)
 		if stamp(path) != info:
 			sys.exit('distx: output changed during transfer: ' + name)
 	print(json.dumps(['done']), flush=True)
@@ -226,19 +259,15 @@ def read_manifest(fd):
 			files.pop(os.fsdecode(path), None)
 	return files, times
 
-def send_file(stream, name, size, mtime):
+def send_file(stream, name, size, mtime, compress):
 	with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW), 'rb') as f:
 		before = os.fstat(f.fileno())
 		if before.st_size != size or before.st_mtime_ns != mtime:
 			sys.exit('distx: changed during scan: ' + name)
-		while size:
-			data = f.read(min(size, 65536))
-			if not data:
-				sys.exit('distx: truncated file: ' + name)
-			stream.write(data)
-			size -= len(data)
+		sent = send_blocks(f, stream, size, compress)
 		if os.fstat(f.fileno()).st_ctime_ns != before.st_ctime_ns:
 			sys.exit('distx: changed during transfer: ' + name)
+	return sent
 
 def forward_input(fd):
 	try:
@@ -292,6 +321,7 @@ def receive_outputs(proc, output, verbose, stamps):
 	# leave the last successful build untouched.
 	pending = {}
 	unchanged = set()
+	stats = {}
 	try:
 		while True:
 			line = proc.stdout.readline()
@@ -317,7 +347,8 @@ def receive_outputs(proc, output, verbose, stamps):
 				path.parent.mkdir(parents=True, exist_ok=True)
 				with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
 					pending[path] = tmp.name
-					copy_record(proc.stdout, tmp, size)
+					received = receive_blocks(proc.stdout, tmp, size)
+					stats[path] = (received, size)
 					os.fchmod(tmp.fileno(), 0o700 if executable else 0o600)
 			elif kind == 'done':
 				break
@@ -337,7 +368,8 @@ def receive_outputs(proc, output, verbose, stamps):
 		for path, tmp in pending.items():
 			os.replace(tmp, path)
 			if verbose:
-				print(f'[distx] Retrieved {path}', file=sys.stderr)
+				received, size = stats[path]
+				print(f'[distx] Retrieved {path} ({received} bytes transferred for {size} bytes)', file=sys.stderr)
 		return 0
 	finally:
 		for tmp in pending.values():
@@ -361,9 +393,10 @@ def run():
 	cargo = (not output and Path(command[0]).name == 'cargo' and command[1:2] == ['build']
 		and not any(arg.startswith('--message-format') for arg in command))
 	key = hashlib.sha256(os.fsencode(socket.gethostname() + '\0' + os.getcwd())).hexdigest()
+	compress = os.environ.get('DISTX_COMPRESS') != '0'
 	ssh = ['ssh', '-T', '--', host, 'python3 -I -c ' + shlex.quote(RECEIVER)]
 	with subprocess.Popen(ssh, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
-		proc.stdin.write(json.dumps([key, files, command, output, cargo]).encode() + b'\n')
+		proc.stdin.write(json.dumps([key, files, command, output, cargo, compress]).encode() + b'\n')
 		proc.stdin.flush()
 		reply = proc.stdout.readline()
 		if not reply:
@@ -371,8 +404,9 @@ def run():
 		needed, removed, candidates = json.loads(reply)
 		known, stamps = local_artifacts(candidates, output, cargo)
 		proc.stdin.write(json.dumps(known).encode() + b'\n')
+		sent = 0
 		for name in needed:
-			send_file(proc.stdin, name, files[name][2], times[name])
+			sent += send_file(proc.stdin, name, files[name][2], times[name], compress)
 		proc.stdin.write(b'!')
 		proc.stdin.flush()
 		if proc.stdout.readline() != b'READY\n':
@@ -380,6 +414,9 @@ def run():
 		if verbose == '1':
 			print(f'[distx] Sync: {len(needed)} sent, {len(files)-len(needed)} unchanged, '
 				f'{removed} removed', file=sys.stderr)
+			if needed:
+				total = sum(files[name][2] for name in needed)
+				print(f'[distx] Uploaded {sent} bytes for {total} bytes', file=sys.stderr)
 		# Forward stdin only after the receiver has consumed the workspace.
 		writer = os.dup(proc.stdin.fileno())
 		proc.stdin.close()
@@ -396,5 +433,5 @@ def run():
 
 try:
 	sys.exit(run())
-except (OSError, ValueError, KeyError) as error:
+except (OSError, ValueError, KeyError, zlib.error) as error:
 	sys.exit(f'distx: workspace sync failed: {error}')

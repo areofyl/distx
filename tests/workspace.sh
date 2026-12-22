@@ -96,6 +96,22 @@ if remote --output local-link/outside true; then exit 1; fi
 test ! -e "$tmp/outside"
 if remote --no-sync --output file true; then exit 1; fi
 
+# Compress repetitive blocks and pass incompressible bytes through verbatim.
+dd if=/dev/zero of=payload bs=65536 count=2 2>/dev/null
+printf 'tail' >> payload
+DISTX_COMPRESS=1 remote --output build/packed cp payload build/packed
+cmp payload build/packed
+grep -Eq 'Uploaded [0-9]{1,4} bytes for 131076 bytes' "$tmp/log"
+grep -Eq 'Retrieved build/packed \([0-9]{1,4} bytes transferred' "$tmp/log"
+dd if=/dev/urandom of=payload bs=65536 count=1 2>/dev/null
+remote --output build/raw cp payload build/raw
+cmp payload build/raw
+grep -q 'Uploaded 65540 bytes for 65536 bytes' "$tmp/log"
+dd if=/dev/zero of=payload bs=65536 count=1 2>/dev/null
+DISTX_COMPRESS=0 remote --output build/plain cp payload build/plain
+grep -q 'Uploaded 65540 bytes for 65536 bytes' "$tmp/log"
+cmp payload build/plain
+
 # Cargo reports fresh binaries even on a cached rebuild.
 if command -v cargo >/dev/null && command -v rustc >/dev/null; then
 	mkdir src
