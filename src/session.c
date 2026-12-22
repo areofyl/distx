@@ -5,6 +5,7 @@
 #include "session.h"
 #include "process.h"
 #include "protocol.h"
+#include "workspace.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -20,9 +21,9 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-static pid_t start_worker(char *host, int *channel, int listener, int ready) {
+static pid_t start_worker(char *host, int *channel, int listener, int ready, bool workspace) {
 	int pair[2];
-	if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair) < 0) {
+	if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) < 0) {
 		perror("socketpair");
 		return -1;
 	}
@@ -36,6 +37,8 @@ static pid_t start_worker(char *host, int *channel, int listener, int ready) {
 		if (dup2(pair[1], STDIN_FILENO) < 0 || dup2(pair[1], STDOUT_FILENO) < 0)
 			_exit(1);
 		close(pair[1]);
+		if (workspace)
+			exec_workspace_worker(host);
 		if (!strcmp(host, "localhost"))
 			_exit(run_worker());
 		execlp("ssh", "ssh", "-T", "--", host,
@@ -127,9 +130,34 @@ static int pass_channel(int client, int channel) {
 	return channel;
 }
 
+/* A workspace channel is reusable only after a complete response. */
+int borrow_workspace(char *host, int *client) {
+	struct sockaddr_un addr = {0};
+	if (!session_address(host, &addr, false))
+		return -1;
+	int fd = open_session(&addr);
+	if (fd < 0)
+		return -1;
+	int channel = write(fd, "S", 1) == 1 ? pass_channel(fd, -1) : -1;
+	if (channel < 0) {
+		close(fd);
+		return -1;
+	}
+	*client = fd;
+	return channel;
+}
+
+static void stop_workspace(int *channel, pid_t pid) {
+	if (*channel < 0)
+		return;
+	close(*channel);
+	*channel = -1;
+	waitpid(pid, NULL, 0);
+}
+
 static void serve_session(char *host, int listener, const char *path, int ready) {
 	int channel;
-	pid_t worker = start_worker(host, &channel, listener, ready);
+	pid_t worker = start_worker(host, &channel, listener, ready, false);
 	if (worker < 0)
 		_exit(1);
 	signal(SIGPIPE, SIG_IGN);
@@ -138,11 +166,18 @@ static void serve_session(char *host, int listener, const char *path, int ready)
 		running = write(ready, "Y", 1) == 1;
 	close(ready);
 
-	int disconnect = -1;
+	int workspace = -1, disconnect = -1;
+	pid_t helper = -1;
 	while (running) {
-		struct pollfd fds[] = {{listener, POLLIN, 0}, {channel, POLLIN, 0}};
-		if (poll(fds, 2, -1) < 0 || fds[1].revents)
+		struct pollfd fds[] = {
+			{listener, POLLIN, 0}, {channel, POLLIN, 0}, {workspace, POLLIN, 0}
+		};
+		if (poll(fds, 3, -1) < 0 || fds[1].revents)
 			break;
+		if (fds[2].revents) {
+			stop_workspace(&workspace, helper);
+			continue;
+		}
 		int client = accept(listener, NULL, NULL);
 		if (client < 0)
 			break;
@@ -152,7 +187,13 @@ static void serve_session(char *host, int listener, const char *path, int ready)
 				disconnect = client;
 				break;
 			}
-			if (op == 'B' && pass_channel(client, channel) >= 0) {
+			if (op == 'S') {
+				if (workspace < 0)
+					helper = start_worker(host, &workspace, listener, client, true);
+				if (workspace >= 0 && (pass_channel(client, workspace) < 0 ||
+					read(client, &op, 1) != 1 || op != 'K'))
+					stop_workspace(&workspace, helper);
+			} else if (op == 'B' && pass_channel(client, channel) >= 0) {
 				/* An interrupted client may leave a partial reply. Retire that session. */
 				running = read(client, &op, 1) == 1 && op == 'K';
 			}
@@ -162,6 +203,7 @@ static void serve_session(char *host, int listener, const char *path, int ready)
 
 	unlink(path);
 	close(listener);
+	stop_workspace(&workspace, helper);
 	bool clean = disconnect >= 0 && exchange(channel, channel, "QUIT\n", "BYE\n");
 	close(channel);
 	waitpid(worker, NULL, 0);
@@ -256,7 +298,7 @@ int worker_session(char *host, int count, char **args, int input, int output) {
 			return 1;
 		}
 	} else {
-		pid = start_worker(host, &channel, -1, -1);
+		pid = start_worker(host, &channel, -1, -1, false);
 		if (pid < 0)
 			return 1;
 		signal(SIGPIPE, SIG_IGN);

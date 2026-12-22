@@ -4,6 +4,7 @@
 
 #include "workspace.h"
 #include "process.h"
+#include "session.h"
 
 #include <blake3.h>
 #include <dirent.h>
@@ -138,6 +139,11 @@ static char sync_helper[] =
 #include "../build/sync.inc"
 ;
 
+_Noreturn void exec_workspace_worker(char *host) {
+	execlp("python3", "python3", "-I", "-c", sync_helper, "--serve", host, (char *)NULL);
+	_exit(127);
+}
+
 static int process_workspace(const char *directory, char *host, char *args[], bool verbose, char *output) {
 	char path[PATH_MAX];
 	size_t length = strlen(directory);
@@ -166,11 +172,18 @@ static int process_workspace(const char *directory, char *host, char *args[], bo
 		perror("workspace manifest");
 		goto done;
 	}
-	char number[32];
+	int client = -1;
+	/* Pipes and sockets can be unbounded. Keep their streaming SSH path. */
+	struct stat input;
+	bool streaming = fstat(STDIN_FILENO, &input) < 0 ||
+		S_ISFIFO(input.st_mode) || S_ISSOCK(input.st_mode);
+	int channel = host && !streaming ? borrow_workspace(host, &client) : -1;
+	char number[32], session[64];
+	snprintf(session, sizeof(session), "%d,%d", channel, client);
 	snprintf(number, sizeof(number), "%d", fd);
 	char *prefix[] = {
 		"python3", "-I", "-c", sync_helper, number, (char *)directory,
-		host ? host : "", verbose ? "1" : "0", output ? output : ""
+		host ? host : "", verbose ? "1" : "0", output ? output : "", session
 	};
 	size_t count = 0, start = sizeof(prefix) / sizeof(*prefix);
 	while (args && args[count])
@@ -184,6 +197,10 @@ static int process_workspace(const char *directory, char *host, char *args[], bo
 		free(command);
 	} else {
 		perror("workspace command");
+	}
+	if (channel >= 0) {
+		close(channel);
+		close(client);
 	}
 	close(fd);
 done:

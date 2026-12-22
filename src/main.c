@@ -35,7 +35,7 @@ int main(int argc, char *argv[]) {
 			"       distx worker\n"
 			"\nCommands:\n"
 			"  run        Execute a command\n"
-			"  connect    Reuse one worker for C compilations, exec and ping\n"
+			"  connect    Reuse SSH workers for workspace builds, C, exec and ping\n"
 			"  disconnect Close the session after the current command\n"
 			"  exec       Run a worker command with piped or redirected stdin\n"
 			"  ping       Measure worker round trips in one session (default 1)\n"

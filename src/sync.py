@@ -1,5 +1,5 @@
 """Embedded by the Makefile. Only the receiver runs on the SSH host."""
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 import hashlib
 import json
 import os
@@ -109,7 +109,10 @@ def fingerprint(stream, signatures=None, block=256 * 1024):
 exec(TRANSFER)
 
 RECEIVER = TRANSFER + r'''
+from contextlib import ExitStack
 import fcntl
+import selectors
+import subprocess
 import json
 import os
 from pathlib import Path
@@ -124,161 +127,200 @@ def private_dir(path):
 		sys.exit("distx: unsafe workspace directory " + str(path))
 	return path
 
-def destination(name, create=False):
-	parts = name.split('/')
-	if any(part in ('', '.', '..') for part in parts):
-		sys.exit("distx: invalid workspace path")
-	parent = root
-	for part in parts[:-1]:
-		parent /= part
-		if create:
-			parent.mkdir(exist_ok=True)
-		if parent.is_symlink():
-			sys.exit("distx: symlink in workspace path " + name)
-	return parent / parts[-1]
+def request(line, stack):
+	def destination(name, create=False):
+		parts = name.split('/')
+		if any(part in ('', '.', '..') for part in parts):
+			sys.exit("distx: invalid workspace path")
+		parent = root
+		for part in parts[:-1]:
+			parent /= part
+			if create:
+				parent.mkdir(exist_ok=True)
+			if parent.is_symlink():
+				sys.exit("distx: symlink in workspace path " + name)
+		return parent / parts[-1]
 
-def stamp(path):
+	def stamp(path):
+		try:
+			st = path.lstat()
+		except (FileNotFoundError, NotADirectoryError):
+			return None
+		if not stat.S_ISREG(st.st_mode):
+			return None
+		return [st.st_ino, st.st_size, st.st_ctime_ns, st.st_mtime_ns, st.st_mode]
+
+	key, files, command, output, cargo, compress, version = json.loads(line)
+	if persistent and version != sys.argv[1]:
+		sys.exit('distx: workspace worker changed. Disconnect and reconnect to update it.')
+	if len(key) != 64 or any(c not in '0123456789abcdef' for c in key):
+		sys.exit("distx: invalid workspace key")
+	base = private_dir(Path.home() / '.distx')
+	project = private_dir(private_dir(base / 'workspaces') / key)
+	lock = os.open(project / 'lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+	fcntl.flock(lock, fcntl.LOCK_EX)
+	stack.callback(os.close, lock)
+	root = private_dir(project / 'tree')
+	manifest = project / 'manifest.json'
+	old = json.loads(manifest.read_bytes()) if manifest.exists() else {}
+
+	# Compare both the saved content digest and the worker's current file identity.
+	needed = []
+	for name, info in files.items():
+		record = old.get(name)
+		if not record or info != record[0] or stamp(destination(name)) != record[1]:
+			needed.append(name)
+	removed = old.keys() - files.keys()
+	# Cargo reports output paths after compilation. Hint with previous names so
+	# even interactive commands need no extra control messages on their stdin.
+	cargo_paths = project / 'cargo-outputs.json'
+	candidates = [output] if output else []
+	if cargo and cargo_paths.exists():
+		candidates = json.loads(cargo_paths.read_bytes())
+	print(json.dumps([needed, len(removed), candidates]), flush=True)
+	local_outputs = json.loads(source.readline())
+
+	# Receive all changes before touching the previous build tree.
+	with tempfile.TemporaryDirectory(dir=project) as staging:
+		for index, name in enumerate(needed):
+			_, executable, remaining = files[name]
+			with open(Path(staging) / str(index), 'wb') as tmp:
+				receive_blocks(source, tmp, remaining)
+				os.fchmod(tmp.fileno(), 0o700 if executable else 0o600)
+		if source.read(1) != b'!':
+			sys.exit("distx: incomplete workspace transfer")
+
+		# Only remove paths owned by the previous manifest. Keep build outputs.
+		for name in removed:
+			path = destination(name)
+			if stamp(path) is not None:
+				path.unlink()
+			for parent in path.parents:
+				if parent == root:
+					break
+				try:
+					parent.rmdir()
+				except OSError:
+					break
+
+		current = {name: old[name] for name in files if name in old}
+		for index, name in enumerate(needed):
+			path = destination(name, True)
+			os.replace(Path(staging) / str(index), path)
+			current[name] = [files[name], stamp(path)]
+		if needed or removed:
+			saved = Path(staging) / 'manifest'
+			saved.write_text(json.dumps(current))
+			os.replace(saved, manifest)
+	print('READY', flush=True)
+	command_input = None
+	if persistent:
+		# Spool redirected input so a command cannot consume the next request.
+		command_input = stack.enter_context(tempfile.TemporaryFile())
+		while True:
+			n, = SIZE.unpack(read_exact(source, SIZE.size))
+			if not n:
+				break
+			if not 0 < n <= BLOCK:
+				sys.exit('distx: invalid input block')
+			command_input.write(read_exact(source, n))
+		command_input.seek(0)
+
+	# Commands returning artifacts use length-prefixed stdout and file records.
+	def relay(data, kind='stdout'):
+		print(json.dumps([kind, len(data)]), flush=True)
+		sys.stdout.buffer.write(data)
+		sys.stdout.buffer.flush()
+
+	def cargo_line(line, artifacts):
+		try:
+			record = json.loads(line)
+		except ValueError:
+			relay(line)
+			return
+		if record.get('reason') != 'compiler-artifact' or not record.get('executable'):
+			return
+		if not set(record['target']['kind']).intersection(('bin', 'example')):
+			return
+		name = os.path.relpath(record['executable'], root)
+		if name.startswith('target/'):
+			artifacts.add(name)
+		else:
+			relay(b'distx: skipping binary outside target/. Use --output for a custom path.\n', 'stderr')
+
+	def build():
+		artifacts = {output} if output else set()
+		if cargo:
+			command.insert(2, '--message-format=json-render-diagnostics')
+		with subprocess.Popen(command, cwd=root, stdin=command_input, stdout=subprocess.PIPE,
+				stderr=subprocess.PIPE) as child, selectors.DefaultSelector() as streams:
+			streams.register(child.stdout, selectors.EVENT_READ, 'stdout')
+			streams.register(child.stderr, selectors.EVENT_READ, 'stderr')
+			partial = b''
+			while streams.get_map():
+				for key, _ in streams.select():
+					data = key.fileobj.read1(65536)
+					if not data:
+						streams.unregister(key.fileobj)
+					elif cargo and key.data == 'stdout':
+						lines = (partial + data).split(b'\n')
+						partial = lines.pop()
+						for row in lines:
+							cargo_line(row + b'\n', artifacts)
+					else:
+						relay(data, key.data)
+			if partial:
+				cargo_line(partial, artifacts)
+			status = child.wait()
+			if status:
+				return status if status > 0 else 128 - status
+
+		if cargo and sorted(artifacts) != candidates:
+			with tempfile.NamedTemporaryFile(dir=project, mode='w', delete=False) as tmp:
+				json.dump(sorted(artifacts), tmp)
+			os.replace(tmp.name, cargo_paths)
+
+		for name in sorted(artifacts):
+			path = destination(name)
+			info = stamp(path)
+			if not info:
+				sys.exit('distx: missing or unsafe output: ' + name)
+			with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), 'rb') as f:
+				size = info[1]
+				executable = bool(info[4] & 0o111)
+				local = local_outputs.get(name)
+				if local and local[:2] == [size, executable]:
+					if fingerprint(f) == local[2] and stamp(path) == info:
+						print(json.dumps(['unchanged', name]), flush=True)
+						continue
+					f.seek(0)
+				print(json.dumps(['file', name, size, executable]), flush=True)
+				send_blocks(f, sys.stdout.buffer, size, compress, local, verify=True)
+			if stamp(path) != info:
+				sys.exit('distx: output changed during transfer: ' + name)
+		return 0
+
 	try:
-		st = path.lstat()
-	except (FileNotFoundError, NotADirectoryError):
-		return None
-	if not stat.S_ISREG(st.st_mode):
-		return None
-	return [st.st_ino, st.st_size, st.st_ctime_ns, st.st_mtime_ns, st.st_mode]
+		status = build()
+	except OSError as e:
+		relay((f'distx: {e}\n').encode(), 'stderr')
+		status = 127 if isinstance(e, FileNotFoundError) else 126
+	print(json.dumps(['done', status]), flush=True)
 
 source = sys.stdin.buffer
-key, files, command, output, cargo, compress = json.loads(source.readline())
-if len(key) != 64 or any(c not in '0123456789abcdef' for c in key):
-	sys.exit("distx: invalid workspace key")
-base = private_dir(Path.home() / '.distx')
-project = private_dir(private_dir(base / 'workspaces') / key)
-lock = os.open(project / 'lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-fcntl.flock(lock, fcntl.LOCK_EX)
-os.set_inheritable(lock, True)
-root = private_dir(project / 'tree')
-manifest = project / 'manifest.json'
-old = json.loads(manifest.read_bytes()) if manifest.exists() else {}
-
-# Compare both the saved content digest and the worker's current file identity.
-needed = []
-for name, info in files.items():
-	record = old.get(name)
-	if not record or info != record[0] or stamp(destination(name)) != record[1]:
-		needed.append(name)
-removed = old.keys() - files.keys()
-# Cargo reports output paths after compilation. Hint with previous names so
-# even interactive commands need no extra control messages on their stdin.
-cargo_paths = project / 'cargo-outputs.json'
-candidates = [output] if output else []
-if cargo and cargo_paths.exists():
-	candidates = json.loads(cargo_paths.read_bytes())
-print(json.dumps([needed, len(removed), candidates]), flush=True)
-local_outputs = json.loads(source.readline())
-
-# Receive all changes before touching the previous build tree.
-with tempfile.TemporaryDirectory(dir=project) as staging:
-	for index, name in enumerate(needed):
-		_, executable, remaining = files[name]
-		with open(Path(staging) / str(index), 'wb') as tmp:
-			receive_blocks(source, tmp, remaining)
-			os.fchmod(tmp.fileno(), 0o700 if executable else 0o600)
-	if source.read(1) != b'!':
-		sys.exit("distx: incomplete workspace transfer")
-
-	# Only remove paths owned by the previous manifest. Keep build outputs.
-	for name in removed:
-		path = destination(name)
-		if stamp(path) is not None:
-			path.unlink()
-		for parent in path.parents:
-			if parent == root:
-				break
-			try:
-				parent.rmdir()
-			except OSError:
-				break
-
-	current = {name: old[name] for name in files if name in old}
-	for index, name in enumerate(needed):
-		path = destination(name, True)
-		os.replace(Path(staging) / str(index), path)
-		current[name] = [files[name], stamp(path)]
-	if needed or removed:
-		saved = Path(staging) / 'manifest'
-		saved.write_text(json.dumps(current))
-		os.replace(saved, manifest)
-os.chdir(root)
-print('READY', flush=True)
-# Commands returning artifacts use length-prefixed stdout and file records.
-def relay(data):
-	print(json.dumps(['stdout', len(data)]), flush=True)
-	sys.stdout.buffer.write(data)
-	sys.stdout.buffer.flush()
-
-def build():
-	if not output and not cargo:
-		os.execvp(command[0], command)
-	import subprocess
-	artifacts = {output} if output else set()
-	if cargo:
-		command.insert(2, '--message-format=json-render-diagnostics')
-	with subprocess.Popen(command, stdout=subprocess.PIPE) as child:
-		if cargo:
-			for line in child.stdout:
-				try:
-					record = json.loads(line)
-				except ValueError:
-					relay(line)
-					continue
-				if record.get('reason') != 'compiler-artifact' or not record.get('executable'):
-					continue
-				if not set(record['target']['kind']).intersection(('bin', 'example')):
-					continue
-				name = os.path.relpath(record['executable'], root)
-				if name.startswith('target/'):
-					artifacts.add(name)
-				else:
-					print('distx: skipping binary outside target/. Use --output for a custom path.', file=sys.stderr)
-		else:
-			while True:
-				data = child.stdout.read1(65536)
-				if not data:
-					break
-				relay(data)
-		status = child.wait()
-		if status:
-			sys.exit(status if status > 0 else 128 - status)
-
-	if cargo and sorted(artifacts) != candidates:
-		with tempfile.NamedTemporaryFile(dir=project, mode='w', delete=False) as tmp:
-			json.dump(sorted(artifacts), tmp)
-		os.replace(tmp.name, cargo_paths)
-
-	for name in sorted(artifacts):
-		path = destination(name)
-		info = stamp(path)
-		if not info:
-			sys.exit('distx: missing or unsafe output: ' + name)
-		with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), 'rb') as f:
-			size = info[1]
-			executable = bool(info[4] & 0o111)
-			local = local_outputs.get(name)
-			if local and local[:2] == [size, executable]:
-				if fingerprint(f) == local[2] and stamp(path) == info:
-					print(json.dumps(['unchanged', name]), flush=True)
-					continue
-				f.seek(0)
-			print(json.dumps(['file', name, size, executable]), flush=True)
-			send_blocks(f, sys.stdout.buffer, size, compress, local, verify=True)
-		if stamp(path) != info:
-			sys.exit('distx: output changed during transfer: ' + name)
-	print(json.dumps(['done']), flush=True)
-
-try:
-	build()
-except OSError as e:
-	print('distx:', e, file=sys.stderr)
-	sys.exit(127 if isinstance(e, FileNotFoundError) else 126)
+persistent = len(sys.argv) > 1
+while True:
+	line = source.readline()
+	if not line:
+		break
+	try:
+		with ExitStack() as stack:
+			request(line, stack)
+	except (SystemExit, OSError, ValueError, zlib.error) as error:
+		print(json.dumps(['error', str(error)]), flush=True)
+		sys.exit(1)
+	if not persistent:
+		break
 '''
 
 def read_manifest(fd):
@@ -361,7 +403,7 @@ def local_artifacts(candidates, output, cargo):
 			stamps[name] = (st.st_dev, st.st_ino, st.st_ctime_ns)
 	return known, stamps
 
-def receive_outputs(proc, output, verbose, stamps):
+def receive_outputs(proc, output, verbose, stamps, persistent):
 	# Stage beside the destination. A failed command or SSH connection must
 	# leave the last successful build untouched.
 	pending = {}
@@ -371,13 +413,13 @@ def receive_outputs(proc, output, verbose, stamps):
 		while True:
 			line = proc.stdout.readline()
 			if not line:
-				status = proc.wait()
-				if not status:
-					sys.exit('distx: incomplete build response')
-				return status
+				sys.exit('distx: incomplete build response')
 			kind, *args = json.loads(line)
-			if kind == 'stdout':
-				copy_record(proc.stdout, sys.stdout.buffer, *args)
+			if kind == 'error':
+				sys.exit(args[0])
+			elif kind in ('stdout', 'stderr'):
+				stream = sys.stdout if kind == 'stdout' else sys.stderr
+				copy_record(proc.stdout, stream.buffer, *args)
 			elif kind == 'unchanged':
 				name, = args
 				if name not in stamps:
@@ -400,14 +442,18 @@ def receive_outputs(proc, output, verbose, stamps):
 					stats[path] = (received, size, reused)
 					os.fchmod(tmp.fileno(), 0o700 if executable else 0o600)
 			elif kind == 'done':
+				status, = args
 				break
 			else:
 				sys.exit('distx: invalid build response')
-		if proc.stdout.read(1) or (output and not pending and output not in unchanged):
-			sys.exit('distx: invalid build output')
-		status = proc.wait()
+		if not persistent:
+			if proc.stdout.read(1):
+				sys.exit('distx: invalid build output')
+			status = proc.wait() or status
 		if status:
 			return status
+		if output and not pending and output not in unchanged:
+			sys.exit('distx: missing build output')
 		for name in unchanged:
 			st = output_path(name).stat()
 			if stamps[name] != (st.st_dev, st.st_ino, st.st_ctime_ns):
@@ -428,10 +474,29 @@ def receive_outputs(proc, output, verbose, stamps):
 			except FileNotFoundError:
 				pass
 
+def ssh_command(host):
+	return ['ssh', '-T', '--', host, 'python3 -I -c ' + shlex.quote(RECEIVER)]
+
+@contextmanager
+def connection(host, channel, client):
+	if channel < 0:
+		with subprocess.Popen(ssh_command(host), stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+			yield proc
+		return
+	from types import SimpleNamespace
+	with socket.socket(fileno=channel) as sock, sock.makefile('rb') as reader, sock.makefile('wb') as writer:
+		yield SimpleNamespace(stdout=reader, stdin=writer)
+	# On exceptions leave the broker unacknowledged so it retires this connection.
+	os.write(client, b'K')
+
 def run():
+	if sys.argv[1] == '--serve':
+		ssh = ssh_command(sys.argv[2])
+		ssh[-1] += ' ' + hashlib.sha256(RECEIVER.encode()).hexdigest()
+		os.execvp('ssh', ssh)
 	os.chdir(sys.argv[2])
 	files, times = read_manifest(int(sys.argv[1]))
-	host, verbose, output, *command = sys.argv[3:]
+	host, verbose, output, session, *command = sys.argv[3:]
 	if not host:
 		for name, info in files.items():
 			print(info[0], name, sep='  ')
@@ -444,22 +509,41 @@ def run():
 		and not any(arg.startswith('--message-format') for arg in command))
 	key = hashlib.sha256(os.fsencode(socket.gethostname() + '\0' + os.getcwd())).hexdigest()
 	compress = os.environ.get('DISTX_COMPRESS') != '0'
-	ssh = ['ssh', '-T', '--', host, 'python3 -I -c ' + shlex.quote(RECEIVER)]
-	with subprocess.Popen(ssh, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
-		proc.stdin.write(json.dumps([key, files, command, output, cargo, compress]).encode() + b'\n')
+	channel, client = map(int, session.split(','))
+	with connection(host, channel, client) as proc:
+		if verbose == '1' and channel >= 0:
+			print('[distx] Transport: persistent workspace worker', file=sys.stderr)
+		version = hashlib.sha256(RECEIVER.encode()).hexdigest() if channel >= 0 else ''
+		header = [key, files, command, output, cargo, compress, version]
+		proc.stdin.write(json.dumps(header).encode() + b'\n')
 		proc.stdin.flush()
 		reply = proc.stdout.readline()
 		if not reply:
 			sys.exit('distx: no workspace response. Check SSH and Python 3 on the host.')
-		needed, removed, candidates = json.loads(reply)
+		response = json.loads(reply)
+		if response[0] == 'error':
+			sys.exit(response[1])
+		needed, removed, candidates = response
 		known, stamps = local_artifacts(candidates, output, cargo)
 		proc.stdin.write(json.dumps(known).encode() + b'\n')
 		sent = 0
 		for name in needed:
 			sent += send_file(proc.stdin, name, files[name][2], times[name], compress)
 		proc.stdin.write(b'!')
+		if channel >= 0:
+			if not os.isatty(0):
+				while True:
+					data = os.read(0, BLOCK)
+					if not data:
+						break
+					proc.stdin.write(SIZE.pack(len(data)))
+					proc.stdin.write(data)
+			proc.stdin.write(SIZE.pack(0))
 		proc.stdin.flush()
-		if proc.stdout.readline() != b'READY\n':
+		reply = proc.stdout.readline()
+		if reply != b'READY\n':
+			if reply.startswith(b'["error",'):
+				sys.exit(json.loads(reply)[1])
 			sys.exit('distx: workspace synchronization failed')
 		if verbose == '1':
 			print(f'[distx] Sync: {len(needed)} sent, {len(files)-len(needed)} unchanged, '
@@ -467,19 +551,13 @@ def run():
 			if needed:
 				total = sum(files[name][2] for name in needed)
 				print(f'[distx] Uploaded {sent} bytes for {total} bytes', file=sys.stderr)
+		if channel >= 0:
+			return receive_outputs(proc, output, verbose == '1', stamps, True)
 		# Forward stdin only after the receiver has consumed the workspace.
 		writer = os.dup(proc.stdin.fileno())
 		proc.stdin.close()
 		threading.Thread(target=forward_input, args=(writer,), daemon=True).start()
-		if output or cargo:
-			return receive_outputs(proc, output, verbose == '1', stamps)
-		while True:
-			chunk = proc.stdout.read1(65536)
-			if not chunk:
-				break
-			sys.stdout.buffer.write(chunk)
-			sys.stdout.buffer.flush()
-		return proc.wait()
+		return receive_outputs(proc, output, verbose == '1', stamps, False)
 
 try:
 	sys.exit(run())

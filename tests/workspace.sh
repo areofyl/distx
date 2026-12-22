@@ -16,6 +16,9 @@ if [ "$1" = -T ]; then shift; fi
 test "$1" = -- && test "$2" = test-host || exit 1
 export HOME="$WORKER"
 cd "$HOME"
+case "$3" in
+	"if command"*) exec "$TEST_DISTX" worker ;;
+esac
 exec sh -c "$3"
 EOF
 chmod +x "$tmp/bin/ssh"
@@ -24,6 +27,7 @@ remote() {
 }
 
 cd "$tmp/project"
+export TEST_BASIS="$PWD/build/delta"
 git init -q
 printf 'ignored\n' > .gitignore
 touch ignored .env
@@ -36,11 +40,30 @@ test ! -e "$WORKER/.distx"
 test "$(wc -l < "$tmp/preview")" -eq 3
 test ! -e "$WORKER/.distx"
 
+if [ "${1:-}" = --connected ]; then
+	export TEST_DISTX="$distx"
+	"$distx" connect test-host >/dev/null
+	trap '"$distx" disconnect test-host >/dev/null; rm -rf "$tmp"' EXIT
+fi
+
 remote make > "$tmp/result"
 test "$(cat "$tmp/result")" = first
 grep -q '3 sent, 0 unchanged' "$tmp/log"
 remote make > "$tmp/result"
 grep -q '0 sent, 3 unchanged' "$tmp/log"
+if [ "${1:-}" = --connected ]; then
+	remote --sync sh -c 'echo "$PPID"' > "$tmp/pid"
+	grep -q 'persistent workspace worker' "$tmp/log"
+	status=0
+	remote --sync sh -c 'echo diagnostic >&2; exit 42' || status=$?
+	test "$status" -eq 42
+	grep -q '^diagnostic$' "$tmp/log"
+	"$distx" ping test-host >/dev/null
+	remote --sync sh -c 'echo "$PPID"' > "$tmp/pid2"
+	cmp "$tmp/pid" "$tmp/pid2"
+	printf streaming | "$distx" run --host test-host --sync cat > "$tmp/input"
+	test "$(cat "$tmp/input")" = streaming
+fi
 printf other > 'data file'
 remote make > "$tmp/result"
 test "$(cat "$tmp/result")" = other
@@ -121,7 +144,6 @@ grep -q '52 bytes transferred for 49156 bytes, 49152 reused locally' "$tmp/log"
 cmp payload build/delta
 
 # A local edit after the client advertises its blocks must not install a bad file.
-export TEST_BASIS="$PWD/build/delta"
 if remote --output build/delta sh -c '
 	printf X | dd of="$TEST_BASIS" bs=1 seek=16384 count=1 conv=notrunc 2>/dev/null
 	printf new >> build/delta
@@ -157,3 +179,11 @@ touch unsafe/outside
 if remote --sync sh -c 'touch "$HOME/ran"'; then exit 1; fi
 test ! -e "$WORKER/outside"
 test ! -e "$WORKER/ran"
+
+if [ "${1:-}" = --connected ]; then
+	# Recover from a failed request without terminating the C session.
+	"$distx" ping test-host >/dev/null
+	"$distx" disconnect test-host >/dev/null
+	trap 'rm -rf "$tmp"' EXIT
+	test ! -e "$HOME/.distx/test-host.sock"
+fi

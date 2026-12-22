@@ -16,7 +16,7 @@ build:
 
 build/main.o: src/process.h src/protocol.h src/scheduler.h src/session.h src/workspace.h
 build/workspace.o: CPPFLAGS += $(BLAKE3_CFLAGS)
-build/workspace.o: src/workspace.h src/process.h build/sync.inc
+build/workspace.o: src/workspace.h src/process.h src/session.h build/sync.inc
 
 # Embed the helper so a standalone distx binary can run it on both machines.
 build/sync.inc: src/sync.py | build
@@ -26,7 +26,7 @@ build/process.o: src/process.h
 build/compiler.o: src/compiler.h src/process.h src/session.h
 build/scheduler.o: src/scheduler.h src/compiler.h src/process.h src/workspace.h
 build/protocol.o build/worker.o: src/protocol.h
-build/session.o: src/session.h src/process.h src/protocol.h
+build/session.o: src/session.h src/process.h src/protocol.h src/workspace.h
 
 TEST_CC = ./distx run --verbose cc
 TEST_OBJECTS = $(addprefix .distx-test/,$(addsuffix .o,main 1 2 3 4 5 6 7 8 9 10 11))
@@ -35,6 +35,7 @@ TEST_OBJECTS = $(addprefix .distx-test/,$(addsuffix .o,main 1 2 3 4 5 6 7 8 9 10
 test-sync: distx
 	sh tests/sync.sh
 	sh tests/workspace.sh
+	sh tests/workspace.sh --connected
 
 test: $(TEST_OBJECTS) | test-sync
 	$(TEST_CC) $(LDFLAGS) -o .distx-test/check $^ $(LDLIBS)

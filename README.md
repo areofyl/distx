@@ -77,6 +77,29 @@ Block reuse works with compression on or off. Files up to 128 MiB use
 An insertion that shifts the block boundaries can cause a full download.
 For a small program, SSH and transfer time can easily exceed local compile time.
 
+## Reuse a workspace worker
+
+If the host also has a working `distx worker` in its PATH or at
+`~/.local/bin/distx`, connect once before repeated builds.
+
+```sh
+distx connect builder
+distx run --host builder --verbose cargo build
+distx run --host builder --verbose cargo build
+distx disconnect builder
+```
+
+The first workspace command opens a dedicated SSH channel and starts the Python
+helper. Later builds reuse that process. Look for `Transport: persistent workspace
+worker` in verbose output. The session also keeps the existing C worker for
+`exec`, `ping` and per-file compilation. Disconnect and reconnect after updating
+distx. Requests to the same session run one at a time.
+
+Connected builds are noninteractive. Terminal stdin is empty and regular file
+input is buffered on the worker. Pipes and sockets use the streaming one-shot
+connection. A broken workspace connection is discarded without retrying the job.
+Without a session, builds continue to work over one-shot SSH.
+
 ## Build your own project
 
 Run from the project root with the compiler and dependencies installed on the
