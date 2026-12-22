@@ -922,7 +922,7 @@ static bool session_address(char *host, struct sockaddr_un *addr, bool create) {
 		return false;
 	}
 	char dir[PATH_MAX];
-	if (snprintf(dir, sizeof(dir), "%s/.distx-sessions", home) >= PATH_MAX) {
+	if (snprintf(dir, sizeof(dir), "%s/.distx", home) >= PATH_MAX) {
 		errno = ENAMETOOLONG;
 		return false;
 	}
