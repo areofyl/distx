@@ -10,11 +10,12 @@ from statistics import median
 from time import perf_counter
 
 from src import sync
+from benchmark_patch import encode_patch, expand_patch
 
 
-def replay(basis, target, executable, compress):
-	info = os.fstat(basis.fileno())
+def replay(basis, target, executable, compress, patch_level=None):
 	basis.seek(0)
+	info = os.fstat(basis.fileno())
 	signatures = []
 	start = perf_counter()
 	digest = sync.fingerprint(basis, signatures, info.st_size)
@@ -32,13 +33,23 @@ def replay(basis, target, executable, compress):
 		return (0, len(target), *signature_stats), (signed - start, perf_counter() - worker, 0, 0, 0)
 	source.seek(0)
 	sent = sync.send_blocks(source, wire, len(target), compress, local, verify=True, timings=timings)
+	if wire.tell() != sent:
+		sys.exit('Incorrect sender byte count')
+	wire.seek(0)
+	if patch_level is not None:
+		# Model a worker with a saved copy. Charge its read and digest check
+		# to the sender, and use the client's own file during reconstruction.
+		basis.seek(0)
+		wire = encode_patch(wire, target, basis.read(), digest, patch_level)
+		sent = len(wire.getbuffer())
 	encoded = perf_counter()
 
-	wire.seek(0)
+	if patch_level is not None:
+		wire = expand_patch(wire, basis, len(target))
 	rebuilt = BytesIO()
 	received, reused = sync.receive_blocks(wire, rebuilt, len(target), basis, verify=True)
 	finished = perf_counter()
-	if sent != received or sent != wire.tell() or wire.read(1):
+	if received != wire.tell() or wire.read(1):
 		sys.exit('Transfer byte counts disagree')
 	if rebuilt.getbuffer() != target:
 		sys.exit('Reconstructed output differs from AFTER')
@@ -76,19 +87,44 @@ def compare_sizes(basis, target, executable, compress, runs):
 			f' {sign:8.2f} {worker:8.2f} {rebuild:8.2f}')
 
 
+def compare_patches(basis, target, executable, runs):
+	modes = [None, 1, 6]
+	results = {level: [] for level in modes}
+	for i in range(runs):
+		for level in (modes if i % 2 == 0 else reversed(modes)):
+			results[level].append(replay(basis, target, executable, True, level))
+
+	print(f'Patch modes require a verified {os.fstat(basis.fileno()).st_size:,}-byte worker copy.')
+	print(f'Verified {runs} {"replay" if runs == 1 else "replays"} per mode. Timings are medians in ms.')
+	print('Mode          Delta bytes   Savings    Worker   Rebuild')
+	for level in modes:
+		(sent, _, _, _), times = summarize(results[level])
+		if level is None:
+			baseline = sent
+		savings = 100 * (1 - sent / baseline) if baseline else 0
+		label = 'Current' if level is None else f'Patch zlib {level}'
+		print(f'{label:<13} {sent:11,} {savings:8.2f}% {times[1]:9.2f} {times[4]:9.2f}')
+
+
 def main():
 	parser = argparse.ArgumentParser(description=__doc__)
-	parser.add_argument('--compare-sizes', action='store_true', help='compare 1, 2, 4 and 8 KiB chunk caps')
+	mode = parser.add_mutually_exclusive_group()
+	mode.add_argument('--compare-sizes', action='store_true', help='compare 1, 2, 4 and 8 KiB chunk caps')
+	mode.add_argument('--compare-patches', action='store_true', help='test compressed differences for unmatched chunks')
 	args = parser.parse_args()
 	runs = os.environ.get('RUNS', '5')
 	if not runs.isascii() or not runs.isdecimal() or int(runs) < 1:
 		sys.exit('RUNS must be a positive integer')
 	runs = int(runs)
 	compress = os.environ.get('DISTX_COMPRESS') != '0'
+	if args.compare_patches and not compress:
+		sys.exit('Patch comparison requires compression. Unset DISTX_COMPRESS or set it to 1.')
 	before = Path(os.environ.get('BEFORE', '.distx-test/delta/before/git'))
 	after = Path(os.environ.get('AFTER', '.distx-test/delta/after/git'))
 	if not before.is_file() or not after.is_file():
 		goal = 'benchmark-delta-sizes' if args.compare_sizes else 'benchmark-delta'
+		if args.compare_patches:
+			goal = 'benchmark-delta-patches'
 		sys.exit(f'Supply two saved files with make {goal} BEFORE=old AFTER=new')
 
 	target = after.read_bytes()
@@ -97,8 +133,10 @@ def main():
 	print(f'{before} -> {after}')
 	compression = 'on' if compress else 'off'
 	with before.open('rb') as basis:
-		if args.compare_sizes:
+		if args.compare_sizes or args.compare_patches:
 			print(f'Full transfer    {full:>12,} bytes (compression {compression})')
+			if args.compare_patches:
+				return compare_patches(basis, target, executable, runs)
 			return compare_sizes(basis, target, executable, compress, runs)
 		results = [replay(basis, target, executable, compress) for _ in range(runs)]
 	(sent, reused, _, _), times = summarize(results)

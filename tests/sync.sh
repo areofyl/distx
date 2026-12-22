@@ -48,3 +48,29 @@ awk '$1 ~ /^[1248]$/ {print $1, $2, $4, $5}' "$tmp/result" > "$tmp/sizes"
 printf '1 8 139 8,192\n2 4 91 8,192\n4 2 67 8,192\n8 1 55 8,192\n' | cmp - "$tmp/sizes"
 BEFORE="$tmp/new file" AFTER="$tmp/new file" RUNS=1 python3 -B benchmark_delta.py > "$tmp/result"
 grep -Eq '^Delta transfer +0 bytes' "$tmp/result"
+
+# Sparse changes benefit from patches. Unrelated input must keep the smaller literal.
+python3 -B - <<'PY'
+from io import BytesIO
+from random import Random
+from tempfile import TemporaryFile
+
+from benchmark_delta import replay
+from benchmark_patch import encode_patch
+
+rng = Random(1)
+old = rng.randbytes(32768)
+with TemporaryFile() as basis:
+	basis.write(old)
+	for target in (old[:77] + b'xyz' + old[80:], old[2000:], rng.randbytes(len(old)), old, b''):
+		current = replay(basis, target, False, True)[0][0]
+		for level in (1, 6):
+			patched = replay(basis, target, False, True, level)[0][0]
+			assert patched <= current
+			if target.startswith(old[:77]) and target != old:
+				assert patched < current
+
+# A stale worker copy must leave the original stream untouched.
+wire = BytesIO(b'original')
+assert encode_patch(wire, old, b'stale', '0' * 64, 6).read() == b'original'
+PY
