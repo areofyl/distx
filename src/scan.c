@@ -1,0 +1,283 @@
+#ifndef __OpenBSD__
+#define _XOPEN_SOURCE 700
+#endif
+
+#include "scan.h"
+
+#include <blake3.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <inttypes.h>
+#include <limits.h>
+#include <stdbool.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static bool build_directory(const char *name) {
+	return !strcmp(name, "build") || !strcmp(name, "target") ||
+		!strcmp(name, ".distx-test") || !strcmp(name, "__pycache__");
+}
+
+static bool generated_file(const char *name) {
+	if (!strncmp(name, ".distx-slots-", sizeof(".distx-slots-") - 1) ||
+		!strncmp(name, ".distx-rotation-", sizeof(".distx-rotation-") - 1))
+		return true;
+
+	const char *ext = strrchr(name, '.');
+	return ext && (!strcmp(ext, ".o") || !strcmp(ext, ".a") || !strcmp(ext, ".so") ||
+		!strcmp(ext, ".bc") || !strcmp(ext, ".pyc") || !strcmp(ext, ".class") ||
+		!strcmp(ext, ".rlib"));
+}
+
+static int hash_file(const char *path, const char *relative, FILE *manifest) {
+	int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+	if (fd < 0) {
+		perror(path);
+		return 1;
+	}
+	struct stat st;
+	if (fstat(fd, &st) || !S_ISREG(st.st_mode)) {
+		fprintf(stderr, "distx: file changed during scan: %s\n", path);
+		close(fd);
+		return 1;
+	}
+	FILE *file = fdopen(fd, "rb");
+	if (!file) {
+		perror(path);
+		close(fd);
+		return 1;
+	}
+
+	unsigned char buffer[64 * 1024];
+	bool executable = st.st_mode & (S_IXUSR | S_IXGRP | S_IXOTH);
+	size_t n = fread(buffer, 1, executable ? 4 : sizeof(buffer), file);
+	/* Keep executable scripts, but skip compiled ELF programs without a suffix. */
+	if (executable && n == 4 && !memcmp(buffer, "\177ELF", 4)) {
+		fclose(file);
+		return 0;
+	}
+
+	blake3_hasher hasher;
+	blake3_hasher_init(&hasher);
+	while (n && !ferror(file)) {
+		blake3_hasher_update(&hasher, buffer, n);
+		n = fread(buffer, 1, sizeof(buffer), file);
+	}
+	if (ferror(file)) {
+		perror(path);
+		fclose(file);
+		return 1;
+	}
+	fclose(file);
+
+	unsigned char digest[BLAKE3_OUT_LEN];
+	blake3_hasher_finalize(&hasher, digest, sizeof(digest));
+	static const char hex[] = "0123456789abcdef";
+	char hash[2 * BLAKE3_OUT_LEN + 1];
+	for (size_t i = 0; i < sizeof(digest); i++) {
+		hash[2 * i] = hex[digest[i] >> 4];
+		hash[2 * i + 1] = hex[digest[i] & 15];
+	}
+	hash[sizeof(hash) - 1] = '\0';
+
+	if (!manifest)
+		return printf("%s  %s\n", hash, relative) < 0;
+
+	/* NUL terminates each record so filenames may contain whitespace. */
+	if (fprintf(manifest, "%s %d %jd %jd %ld %s%c", hash, executable, (intmax_t)st.st_size,
+		(intmax_t)st.st_mtim.tv_sec, st.st_mtim.tv_nsec, relative, 0) < 0) {
+		perror("workspace manifest");
+		return 1;
+	}
+	return 0;
+}
+
+static int scan_directory(char path[PATH_MAX], size_t prefix, FILE *paths) {
+	struct dirent **entries;
+	int count = scandir(path, &entries, NULL, alphasort);
+	if (count < 0) {
+		perror(path);
+		return 1;
+	}
+
+	/* Each recursive call appends to the same buffer after its directory. */
+	size_t offset = strlen(path);
+	if (offset && path[offset - 1] != '/')
+		path[offset++] = '/';
+	if (!prefix)
+		prefix = offset;
+
+	int status = 0;
+	for (int i = 0; i < count; i++) {
+		const char *name = entries[i]->d_name;
+		if (!strcmp(name, ".") || !strcmp(name, "..") || !strcmp(name, ".git") ||
+			!strcmp(name, ".distx") || !strcmp(name, ".ssh") || !strcmp(name, ".gnupg") ||
+			!strcmp(name, ".aws") || !strcmp(name, ".netrc") || !strcmp(name, ".env") ||
+			!strncmp(name, ".env.", 5))
+			continue;
+
+		size_t length = strlen(name);
+		if (offset + length >= PATH_MAX) {
+			errno = ENAMETOOLONG;
+			perror(name);
+			status = 1;
+			break;
+		}
+		memcpy(path + offset, name, length + 1);
+
+		struct stat st;
+		if (lstat(path, &st) < 0) {
+			perror(path);
+			status = 1;
+			break;
+		}
+		if (S_ISDIR(st.st_mode) && !build_directory(name))
+			status = scan_directory(path, prefix, paths);
+		else if (S_ISREG(st.st_mode) && !generated_file(name)) {
+			if (fprintf(paths, "%s%c", path + prefix, 0) < 0) {
+				perror("workspace paths");
+				status = 1;
+			}
+		}
+		if (status)
+			break;
+	}
+
+	for (int i = 0; i < count; i++)
+		free(entries[i]);
+	free(entries);
+	return status;
+}
+
+/* Check parent worktrees too, including a linked worktree's .git file. */
+static int in_worktree(const char *directory) {
+	char root[PATH_MAX + sizeof("/.git/HEAD")];
+	if (!realpath(directory, root))
+		return -1;
+	size_t n = strlen(root);
+	for (;;) {
+		struct stat st;
+		memcpy(root + n, "/.git", sizeof("/.git"));
+		if (stat(root, &st) == 0) {
+			if (S_ISREG(st.st_mode))
+				return 1;
+			memcpy(root + n, "/.git/HEAD", sizeof("/.git/HEAD"));
+			if (stat(root, &st) == 0)
+				return S_ISREG(st.st_mode);
+			if (errno != ENOENT)
+				return -1;
+		} else if (errno != ENOENT) {
+			return -1;
+		}
+		if (n <= 1)
+			return 0;
+		root[n] = '\0';
+		n = strrchr(root, '/') - root;
+	}
+}
+
+/* Spool both sides so a large ignored tree cannot deadlock two pipes. */
+static int check_ignored(const char *directory, FILE *paths, FILE *ignored) {
+	if (fseek(paths, 0, SEEK_SET))
+		return -1;
+	pid_t pid = fork();
+	if (pid < 0)
+		return -1;
+	if (!pid) {
+		if (dup2(fileno(paths), STDIN_FILENO) < 0 || dup2(fileno(ignored), STDOUT_FILENO) < 0)
+			_exit(127);
+		execlp("git", "git", "-C", directory, "check-ignore", "-z", "--stdin", (char *)NULL);
+		perror("git");
+		_exit(127);
+	}
+	int status;
+	while (waitpid(pid, &status, 0) < 0) {
+		if (errno != EINTR)
+			return -1;
+	}
+	/* Git returns one when no paths matched. Other failures must stop the sync. */
+	if (!WIFEXITED(status) || WEXITSTATUS(status) > 1)
+		return -1;
+	return fseek(ignored, 0, SEEK_SET);
+}
+
+/* check-ignore emits the matching subset in input order. Keep names
+ * NUL-delimited until we have excluded ignored files, before opening them. */
+static int hash_inputs(const char *directory, FILE *paths, FILE *ignored, FILE *manifest) {
+	if (fseek(paths, 0, SEEK_SET)) {
+		perror("workspace paths");
+		return 1;
+	}
+	char path[PATH_MAX];
+	size_t prefix = strlen(directory);
+	memcpy(path, directory, prefix);
+	if (path[prefix - 1] != '/')
+		path[prefix++] = '/';
+
+	char *name = NULL, *skip = NULL;
+	size_t capacity = 0, skip_capacity = 0;
+	ssize_t next = getdelim(&skip, &skip_capacity, 0, ignored);
+	ssize_t length;
+	int status = 1;
+	while ((length = getdelim(&name, &capacity, 0, paths)) >= 0) {
+		if (name[length - 1] || (size_t)length > sizeof(path) - prefix) {
+			fprintf(stderr, "distx: invalid workspace path\n");
+			goto done;
+		}
+		if (next == length && !memcmp(skip, name, length)) {
+			next = getdelim(&skip, &skip_capacity, 0, ignored);
+			continue;
+		}
+		memcpy(path + prefix, name, length);
+		if (hash_file(path, name, manifest))
+			goto done;
+	}
+	if (next >= 0 || !feof(ignored) || !feof(paths)) {
+		fprintf(stderr, "distx: incomplete workspace path filter\n");
+		goto done;
+	}
+	status = 0;
+done:
+	free(name);
+	free(skip);
+	return status;
+}
+
+int scan_workspace(const char *directory, FILE *manifest) {
+	char path[PATH_MAX];
+	size_t length = strlen(directory);
+	if (!length || length >= sizeof(path)) {
+		fprintf(stderr, "distx: invalid workspace directory\n");
+		return 1;
+	}
+	memcpy(path, directory, length + 1);
+	FILE *paths = tmpfile();
+	FILE *ignored = tmpfile();
+	int status = 1;
+	if (!paths || !ignored) {
+		perror("workspace paths");
+		goto done;
+	}
+	if (scan_directory(path, 0, paths))
+		goto done;
+	int git = in_worktree(directory);
+	if (git < 0 || (git && check_ignored(directory, paths, ignored))) {
+		fprintf(stderr, "distx: cannot check ignored files\n");
+		goto done;
+	}
+	status = hash_inputs(directory, paths, ignored, manifest);
+	if (!manifest && fflush(stdout)) {
+		perror("workspace preview");
+		status = 1;
+	}
+done:
+	if (ignored)
+		fclose(ignored);
+	if (paths)
+		fclose(paths);
+	return status;
+}

@@ -27,16 +27,6 @@ def read_manifest(fd):
 		name = os.fsdecode(path)
 		files[name] = [digest.decode(), int(mode), int(size)]
 		times[name] = int(seconds) * 10**9 + int(nanos)
-	# Avoid uploading ignored files such as local credentials in a Git project.
-	cwd = Path.cwd()
-	if any((p / '.git').is_file() or (p / '.git/HEAD').is_file() for p in (cwd, *cwd.parents)):
-		paths = b''.join(os.fsencode(name) + b'\0' for name in files)
-		result = subprocess.run(['git', 'check-ignore', '-z', '--stdin'], input=paths,
-			stdout=subprocess.PIPE)
-		if result.returncode not in (0, 1):
-			sys.exit('distx: cannot check ignored files')
-		for path in result.stdout.split(b'\0')[:-1]:
-			files.pop(os.fsdecode(path), None)
 	return files, times
 
 def send_file(stream, name, size, mtime, compress):
@@ -71,11 +61,6 @@ def workspace(manifest, host, flags, output, command, receiver, worker=None, cli
 	if profile:
 		start = perf_counter()
 	files, times = read_manifest(manifest)
-	if not host:
-		for name, info in files.items():
-			print(info[0], name, sep='  ')
-		return 0
-
 	if output:
 		output = str(output_path(output))
 		files.pop(output, None)
@@ -245,8 +230,7 @@ def main(receiver):
 	try:
 		if sys.argv[1] == '--serve':
 			sys.exit(serve(sys.argv[2], receiver))
-		os.chdir(sys.argv[2])
-		host, flags, output, *command = sys.argv[3:]
+		host, flags, output, *command = sys.argv[2:]
 		sys.exit(workspace(int(sys.argv[1]), host, int(flags), output, command, receiver))
 	except (OSError, ValueError, KeyError, zlib.error) as error:
 		sys.exit(f'distx: workspace sync failed: {error}')

@@ -34,6 +34,27 @@ for invalid in "$root/missing" "$root/test.c"; do
 	fi
 done
 
+# Filter before opening files. Match from a worktree subdirectory,
+# preserve tracked files, and keep a Git failure from exposing ignored paths.
+project="$tmp/git project"
+mkdir -p "$project/sub"
+git init -q "$project"
+printf '*.cache\n' > "$project/.gitignore"
+touch "$project/sub/tracked.cache" "$project/sub/private file.cache"
+git -C "$project" add -f sub/tracked.cache
+chmod 000 "$project/sub/private file.cache"
+printf '%s  tracked.cache\n' "$empty" > "$tmp/expected"
+./distx sync --dry-run "$project/sub/" > "$tmp/actual"
+cmp "$tmp/expected" "$tmp/actual"
+mkdir "$tmp/bin"
+printf '#!/bin/sh\nexit 128\n' > "$tmp/bin/git"
+chmod +x "$tmp/bin/git"
+if PATH="$tmp/bin:$PATH" ./distx sync --dry-run "$project/sub" > "$tmp/actual" 2>"$tmp/error"; then
+	exit 1
+fi
+grep -q 'cannot check ignored files' "$tmp/error"
+test ! -s "$tmp/actual"
+
 # Offline replay counts one 12-byte reference, an 11-byte literal and a checksum.
 dd if=/dev/zero of="$tmp/old file" bs=8192 count=1 2>/dev/null
 (cat "$tmp/old file"; printf abc) > "$tmp/new file"

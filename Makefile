@@ -7,7 +7,7 @@ BINDIR ?= $(PREFIX)/bin
 INSTALL ?= install
 
 OBJECTS = build/main.o build/process.o build/compiler.o build/scheduler.o \
-	build/protocol.o build/worker.o build/session.o build/workspace.o
+	build/protocol.o build/worker.o build/session.o build/workspace.o build/scan.o
 
 distx: $(OBJECTS)
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $^ $(BLAKE3_LIBS) $(LDLIBS)
@@ -45,8 +45,9 @@ test-chunks: build/chunks.so
 	@sh tests/chunks.sh
 
 build/main.o: src/process.h src/protocol.h src/scheduler.h src/session.h src/workspace.h
-build/workspace.o: CPPFLAGS += $(BLAKE3_CFLAGS)
-build/workspace.o: src/workspace.h src/process.h src/session.h build/sync.inc
+build/workspace.o build/scan.o: CPPFLAGS += $(BLAKE3_CFLAGS)
+build/scan.o: src/scan.h
+build/workspace.o: src/scan.h src/workspace.h src/process.h src/session.h build/sync.inc
 
 # Embed the helper so a standalone distx binary can run it on both machines.
 build/sync.inc: src/embed.py src/sync.py src/artifacts.py src/transfer.py src/receiver.py | build
