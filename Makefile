@@ -82,6 +82,9 @@ compare: distx
 	@python3 -u compare.py "$(MAKE)"
 
 # Replay two saved outputs offline, e.g. make benchmark-delta BEFORE=old AFTER=new RUNS=5
-.PHONY: benchmark-delta
+.PHONY: benchmark-delta benchmark-delta-sizes
 benchmark-delta:
 	@python3 -B benchmark_delta.py
+
+benchmark-delta-sizes:
+	@python3 -B benchmark_delta.py --compare-sizes

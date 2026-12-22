@@ -1,5 +1,7 @@
 """Replay the workspace artifact protocol offline using two saved files."""
 
+import argparse
+import json
 import os
 import sys
 from io import BytesIO
@@ -7,7 +9,7 @@ from pathlib import Path
 from statistics import median
 from time import perf_counter
 
-from src.sync import fingerprint, receive_blocks, send_blocks
+from src import sync
 
 
 def replay(basis, target, executable, compress):
@@ -15,53 +17,93 @@ def replay(basis, target, executable, compress):
 	basis.seek(0)
 	signatures = []
 	start = perf_counter()
-	digest = fingerprint(basis, signatures, info.st_size)
+	digest = sync.fingerprint(basis, signatures, info.st_size)
 	signed = perf_counter()
 
+	# Only a worker without cached signatures needs this JSON list.
+	signature_stats = len(signatures), len(json.dumps(signatures))
 	local = [info.st_size, bool(info.st_mode & 0o111), digest, signatures]
 	source = BytesIO(target)
 	wire = BytesIO()
 	timings = dict(chunks=0, compression=0)
+	worker = perf_counter()
 	# Mirror the worker's unchanged-output shortcut before encoding a delta.
-	if local[:2] == [len(target), executable] and fingerprint(source) == digest:
-		return 0, len(target), (signed - start, perf_counter() - signed, 0, 0, 0)
+	if local[:2] == [len(target), executable] and sync.fingerprint(source) == digest:
+		return (0, len(target), *signature_stats), (signed - start, perf_counter() - worker, 0, 0, 0)
 	source.seek(0)
-	sent = send_blocks(source, wire, len(target), compress, local, verify=True, timings=timings)
+	sent = sync.send_blocks(source, wire, len(target), compress, local, verify=True, timings=timings)
 	encoded = perf_counter()
 
 	wire.seek(0)
 	rebuilt = BytesIO()
-	received, reused = receive_blocks(wire, rebuilt, len(target), basis, verify=True)
+	received, reused = sync.receive_blocks(wire, rebuilt, len(target), basis, verify=True)
 	finished = perf_counter()
 	if sent != received or sent != wire.tell() or wire.read(1):
 		sys.exit('Transfer byte counts disagree')
 	if rebuilt.getbuffer() != target:
 		sys.exit('Reconstructed output differs from AFTER')
-	return sent, reused, (signed - start, encoded - signed, timings['chunks'],
+	return (sent, reused, *signature_stats), (signed - start, encoded - worker, timings['chunks'],
 		timings['compression'], finished - encoded)
 
 
+def summarize(results):
+	counts = results[0][0]
+	if any(row[0] != counts for row in results):
+		sys.exit('Transfer size, reuse or signatures changed between runs')
+	timings = [median(values) * 1000 for values in zip(*(row[1] for row in results))]
+	return counts, timings
+
+
+def compare_sizes(basis, target, executable, compress, runs):
+	from unittest.mock import patch
+
+	caps = [1024, 2048, 4096, 8192]
+	results = {cap: [] for cap in caps}
+	for i in range(runs):
+		# Alternate order and scope the override to one offline replay. Signing,
+		# sending and receiving must agree on the cap for variable-length chunks.
+		for cap in (caps if i % 2 == 0 else reversed(caps)):
+			with patch.object(sync, 'artifact_block', lambda size: cap):
+				results[cap].append(replay(basis, target, executable, compress))
+
+	print(f'Verified {runs} {"run" if runs == 1 else "runs"} per cap. Timings are medians in ms.')
+	print('Signature bytes count the uncached JSON list separately from the delta.')
+	print('Cap (KiB)  Signatures   Sig bytes  Delta bytes  Reused bytes     Sign   Worker  Rebuild')
+	for cap in caps:
+		(sent, reused, count, metadata), times = summarize(results[cap])
+		sign, worker, _, _, rebuild = times
+		print(f'{cap // 1024:9} {count:11,} {metadata:11,} {sent:12,} {reused:13,}'
+			f' {sign:8.2f} {worker:8.2f} {rebuild:8.2f}')
+
+
 def main():
+	parser = argparse.ArgumentParser(description=__doc__)
+	parser.add_argument('--compare-sizes', action='store_true', help='compare 1, 2, 4 and 8 KiB chunk caps')
+	args = parser.parse_args()
 	runs = os.environ.get('RUNS', '5')
 	if not runs.isascii() or not runs.isdecimal() or int(runs) < 1:
 		sys.exit('RUNS must be a positive integer')
+	runs = int(runs)
 	compress = os.environ.get('DISTX_COMPRESS') != '0'
 	before = Path(os.environ.get('BEFORE', '.distx-test/delta/before/git'))
 	after = Path(os.environ.get('AFTER', '.distx-test/delta/after/git'))
 	if not before.is_file() or not after.is_file():
-		sys.exit('Supply two saved files with make benchmark-delta BEFORE=old AFTER=new')
+		goal = 'benchmark-delta-sizes' if args.compare_sizes else 'benchmark-delta'
+		sys.exit(f'Supply two saved files with make {goal} BEFORE=old AFTER=new')
 
 	target = after.read_bytes()
 	executable = bool(after.stat().st_mode & 0o111)
-	full = send_blocks(BytesIO(target), BytesIO(), len(target), compress, verify=True)
-	with before.open('rb') as basis:
-		results = [replay(basis, target, executable, compress) for _ in range(int(runs))]
-	sent, reused, _ = results[0]
-	if any(row[:2] != (sent, reused) for row in results):
-		sys.exit('Transfer size or reuse changed between runs')
-
+	full = sync.send_blocks(BytesIO(target), BytesIO(), len(target), compress, verify=True)
 	print(f'{before} -> {after}')
-	print(f'Verified {runs} {"run" if int(runs) == 1 else "runs"}, compression {"on" if compress else "off"}')
+	compression = 'on' if compress else 'off'
+	with before.open('rb') as basis:
+		if args.compare_sizes:
+			print(f'Full transfer    {full:>12,} bytes (compression {compression})')
+			return compare_sizes(basis, target, executable, compress, runs)
+		results = [replay(basis, target, executable, compress) for _ in range(runs)]
+	(sent, reused, _, _), times = summarize(results)
+
+	print(f'Verified {runs} {"run" if runs == 1 else "runs"}, compression {compression}')
 	print(f'Full transfer    {full:>12,} bytes')
 	difference = 100 * (sent / full - 1)
 	print(f'Delta transfer   {sent:>12,} bytes ({difference:+.2f}% vs full)')
@@ -69,8 +111,8 @@ def main():
 	print('Median local timings')
 	labels = ('Basis signatures', 'Worker processing', '  Chunking and matching',
 		'  Compression', 'Reconstruction and verification')
-	for label, values in zip(labels, zip(*(row[2] for row in results))):
-		print(f'{label:<32} {median(values) * 1000:>9.2f} ms')
+	for label, elapsed in zip(labels, times):
+		print(f'{label:<32} {elapsed:>9.2f} ms')
 
 
 if __name__ == '__main__':
