@@ -64,6 +64,7 @@ TEST_OBJECTS = $(addprefix .distx-test/,$(addsuffix .o,main 1 2 3 4 5 6 7 8 9 10
 
 .PHONY: test test-sync $(TEST_OBJECTS) clean
 test-sync: distx
+	sh tests/hosts.sh
 	sh tests/sync.sh
 	sh tests/workspace.sh
 	sh tests/workspace.sh --connected

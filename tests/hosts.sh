@@ -1,0 +1,19 @@
+#!/bin/sh
+set -eu
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+cat > "$tmp/ssh" <<'EOF'
+#!/bin/sh
+test "$1" = -- || exit 1
+printf '%s %s\n' "$2" "$3"
+EOF
+printf '#!/bin/sh\necho local\n' > "$tmp/cc"
+chmod +x "$tmp/ssh" "$tmp/cc"
+export PATH="$tmp:$PATH" DISTX_HOSTS=pool DISTX_HOST=default
+test "$(./distx run --host foo cc -dumpmachine)" = "foo 'cc' '-dumpmachine'"
+test "$(./distx run cc -dumpmachine)" = "default 'cc' '-dumpmachine'"
+test "$(./distx run --host localhost cc -dumpmachine)" = local
+test "$(./distx run --host foo cc hello.o -o hello)" = "foo 'cc' 'hello.o' '-o' 'hello'"
+unset DISTX_HOST
+test "$(./distx run cc hello.o -o hello)" = local
+test "$(./distx run cc -dumpmachine)" = local

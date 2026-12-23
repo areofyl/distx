@@ -251,11 +251,12 @@ int run_job(char *host, char *args[], int count, bool verbose, enum sync_mode sy
 		(sync == SYNC_BUILD ? WORKSPACE_AUTO_OUTPUTS : 0);
 	job.sync = output || sync == SYNC_ON || sync == SYNC_DISCOVER || sync == SYNC_BUILD ||
 		(sync == SYNC_AUTO && build_command(args));
-	if (!job.sync && !can_distribute(args, count, &job.compile))
-		return run_on_host("localhost", &job);
-
 	if (!host)
 		host = getenv("DISTX_HOST");
+	/* Only the pool may choose a local link or compiler probe. A pinned
+	 * command still runs on its requested host even without a C adapter. */
+	if (!job.sync && !can_distribute(args, count, &job.compile) && !(host && *host))
+		return run_on_host("localhost", &job);
 	if (host && *host) {
 		if (*host == '-') {
 			fprintf(stderr, "Invalid DISTX_HOST: host cannot start with '-'\n");
