@@ -59,13 +59,20 @@ def workspace_lock(project, create=False):
 
 def usage(project):
 	total = 0
+	links = set()
 	def failed(error):
 		raise error
 	for _, dirs, files, fd in os.fwalk(project, onerror=failed, follow_symlinks=False):
 		total += os.fstat(fd).st_blocks * 512
 		for name in files:
 			try:
-				total += os.stat(name, dir_fd=fd, follow_symlinks=False).st_blocks * 512
+				info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+				if info.st_nlink > 1:
+					key = (info.st_dev, info.st_ino)
+					if key in links:
+						continue
+					links.add(key)
+				total += info.st_blocks * 512
 			except FileNotFoundError:
 				continue
 	return total

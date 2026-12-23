@@ -14,6 +14,16 @@ cd "$HOME"
 exec sh -c "$4"
 EOF
 chmod +x "$tmp/bin/ssh"
+python3 -B - "$tmp" <<'PY'
+import os, sys
+from pathlib import Path
+from src.storage import usage
+root = Path(sys.argv[1]) / 'accounting'
+root.mkdir()
+(root / 'one').write_bytes(b'a' * 65536)
+os.link(root / 'one', root / 'two')
+assert usage(root) == (root.stat().st_blocks + (root / 'one').stat().st_blocks) * 512
+PY
 cd "$tmp/first project"
 echo data > input
 "$distx" run --host test-host --sync sh -c 'ln -s "$HOME" outside' </dev/null
