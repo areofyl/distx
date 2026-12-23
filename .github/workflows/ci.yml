@@ -44,7 +44,7 @@ jobs:
           export PATH="$(dirname "$(rustup which cargo)"):$PATH"
           cargo --version
           rustc --version
-          make -j2 test test-chunks TEST_CC="./distx run --verbose $CC"
+          make -j2 test test-chunks test-no-adapters TEST_CC="./distx run --verbose $CC"
 
       - name: Check installation and removal
         run: |
