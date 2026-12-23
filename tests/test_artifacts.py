@@ -1,5 +1,6 @@
 """Client publication and ownership tests with an isolated project and home."""
 from io import BytesIO
+import json
 import os
 from pathlib import Path
 import tempfile
@@ -7,7 +8,25 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from src.artifacts import InstalledOutputs, artifact_stamp, publish, receive_outputs
+from src.artifacts import ArtifactCache, InstalledOutputs, artifact_stamp, publish, receive_outputs
+
+class ManifestCache(unittest.TestCase):
+	def test_large_manifest_delta_and_digest_fallback(self):
+		cache = ArtifactCache.__new__(ArtifactCache)
+		cache.manifest = bytearray(64 + 4 + 512)
+		before = b'a' * 64
+		after = before[:32] + b'b' * 32
+		files = {str(i): ['c' * 64, 0, 123] for i in range(40)}
+		payload = json.dumps(files).encode()
+		self.assertGreater(len(payload), len(cache.manifest))
+		cache.remember_manifest(before, payload)
+		files.pop('1')
+		files['2'] = ['d' * 64, 1, 1]
+		update = cache.manifest_update(after, files, json.dumps(files).encode())
+		self.assertEqual(update, [before[32:].hex(), {'2': files['2']}, ['1']])
+		cache.remember_manifest(before, os.urandom(2048))
+		self.assertIsNone(cache.manifest_update(before, files, payload))
+		self.assertIs(cache.manifest_update(after, files, payload), files)
 
 class Publication(unittest.TestCase):
 	def setUp(self):

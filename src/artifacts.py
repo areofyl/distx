@@ -10,6 +10,7 @@ import stat
 import sys
 import tempfile
 from time import perf_counter
+import zlib
 
 from .products import eligible, load_outputs, save_outputs
 from .transfer import CACHE_SLOTS, SIZE, TimedStream, fingerprint, receive_blocks
@@ -56,7 +57,8 @@ class ArtifactCache:
 		if not size:
 			return files
 		start = 64 + SIZE.size
-		previous = json.loads(self.manifest[start:start + size])
+		encoded = self.manifest[start:start + abs(size)]
+		previous = json.loads(zlib.decompress(encoded) if size < 0 else encoded)
 		changed = {name: info for name, info in files.items() if previous.get(name) != info}
 		deleted = list(previous.keys() - files.keys())
 		delta = [self.manifest[32:64].hex(), changed, deleted]
@@ -64,10 +66,18 @@ class ArtifactCache:
 
 	def remember_manifest(self, snapshot, payload):
 		start = 64 + SIZE.size
-		if len(payload) > len(self.manifest) - start:
+		# A negative length marks compressed JSON in the local session only.
+		# Large source trees can still send deltas without growing the mapping.
+		capacity = len(self.manifest) - start
+		size = len(payload)
+		if capacity < size <= 8 * capacity:
+			payload = zlib.compress(payload, 1)
+			size = -len(payload)
+		if len(payload) > capacity:
 			payload = b''
+			size = 0
 		self.manifest[:64] = snapshot
-		SIZE.pack_into(self.manifest, 64, len(payload))
+		SIZE.pack_into(self.manifest, 64, size)
 		self.manifest[start:start + len(payload)] = payload
 
 	def update_remote(self, digests):
