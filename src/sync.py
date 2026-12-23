@@ -9,13 +9,12 @@ from pathlib import Path
 import socket
 import subprocess
 import sys
-import re
 import struct
 import threading
 from time import perf_counter
 import zlib
 
-from . import storage
+from . import adapters, storage
 from .artifacts import ArtifactCache, InstalledOutputs, local_artifacts, output_path, receive_outputs, report_time
 from .changes import local_build
 from .transfer import BLOCK, SIZE, compression_mode, read_exact, send_blocks
@@ -59,24 +58,6 @@ def forward_input(fd):
 def ssh_command(host, receiver):
 	return ['ssh', '-T', '--', host, 'python3 -I -c ' + shlex.quote(receiver)]
 
-def remote_cargo(host):
-	override = os.environ.get('DISTX_REMOTE_CARGO')
-	if override:
-		return override
-	path = Path.home() / '.distx' / 'cargo.json'
-	try:
-		tools = json.loads(path.read_text(encoding='utf-8'))
-	except FileNotFoundError:
-		return 'cargo'
-	except ValueError as error:
-		raise ValueError(f'{path}: {error}') from error
-	if not isinstance(tools, dict):
-		raise ValueError(f'{path}: expected a map of SSH hosts to Cargo executables')
-	tool = tools.get(host, 'cargo')
-	if not isinstance(tool, str) or not tool.strip() or '\0' in tool:
-		raise ValueError(f'{path}: expected a Cargo executable for {host}')
-	return tool
-
 def workspace(manifest, host, flags, output, command, receiver, worker=None, client=None, cache=None):
 	verbose = bool(flags & 1)
 	profile = bool(flags & 2)
@@ -87,10 +68,8 @@ def workspace(manifest, host, flags, output, command, receiver, worker=None, cli
 	if output:
 		output = str(output_path(output))
 		files.pop(output, None)
-		known, stamps = local_artifacts([output], output, False, cache, verbose)
+		known, stamps = local_artifacts([output], output, cache, verbose)
 	automatic = bool(flags & 16)
-	cargo = (automatic and Path(command[0]).name == 'cargo' and command[1:2] == ['build']
-		and not any(arg.startswith('--message-format') for arg in command))
 	key = hashlib.sha256(os.fsencode(socket.gethostname() + '\0' + os.getcwd())).hexdigest()
 	# Previously returned binaries in the project root must not be uploaded
 	# as sources on the next sync, even when the caller switches commands.
@@ -123,23 +102,18 @@ def workspace(manifest, host, flags, output, command, receiver, worker=None, cli
 				sys.exit('distx: missing manifest digest')
 			snapshot = bytes.fromhex(key) + digest
 			update = cache.manifest_update(snapshot, files, payload)
-		# Detect Cargo artifacts using the original command. A wrapper can have
-		# any name, and its path must be part of the worker's output reuse key.
-		if command[0] == 'cargo' and len(command) > 1 and command[1] in ('build', 'check'):
+		parser = None
+		reuse = bool(flags & 4) and inline is not None
+		if not flags & 32:
 			try:
-				command[0] = remote_cargo(host)
+				parser = adapters.prepare(command, host, automatic, verbose)
 			except (OSError, ValueError) as error:
 				print(f'distx: {error}', file=sys.stderr)
 				return 1
-			if verbose:
-				print(f'[distx] Remote Cargo: {command[0]}', file=sys.stderr)
-		reuse = bool(flags & 4) and inline is not None
-		if reuse and Path(command[0]).name in ('make', 'gmake'):
-			# Explicit rebuilds always run, including combined short options.
-			if any(arg == '--always-make' or re.match(r'^-[^-]*B', arg) for arg in command[1:]):
+			if reuse and adapters.force_build(command):
 				reuse = False
-		header = [key, update, command, output, cargo, compress, version, inline, profile, reuse, kib,
-			discover, automatic and not cargo]
+		header = [key, update, command, output, parser, compress, version, inline, profile, reuse, kib,
+			discover, automatic and not parser]
 		proc.stdin.write(json.dumps(header).encode() + b'\n')
 		if worker is not None:
 			proc.stdin.write(digest)
@@ -164,7 +138,7 @@ def workspace(manifest, host, flags, output, command, receiver, worker=None, cli
 			print(f'[distx] Full-file compression: {compress or "off"}', file=sys.stderr)
 		if inline is None:
 			if not output:
-				known, stamps = local_artifacts(candidates, output, cargo, cache, verbose, installed)
+				known, stamps = local_artifacts(candidates, output, cache, verbose, installed)
 			proc.stdin.write(json.dumps(known).encode() + b'\n')
 		sent = 0
 		for name in needed:

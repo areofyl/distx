@@ -136,14 +136,14 @@ def local_fingerprint(f, name, st, cache, verbose):
 			slot[:len(record)] = record
 	return digest, signatures
 
-def local_artifacts(candidates, output, cargo, cache, verbose, installed=None):
+def local_artifacts(candidates, output, cache, verbose, installed=None):
 	known, stamps = {}, {}
 	for name in candidates:
 		if installed is not None:
 			if name not in installed.stamps:
 				continue
 			check_destination(name, installed.stamps[name])
-		elif name != output and not (cargo and name.startswith('target/')):
+		elif name != output:
 			sys.exit('distx: unexpected output candidate')
 		path = output_path(name)
 		if not path.is_file():

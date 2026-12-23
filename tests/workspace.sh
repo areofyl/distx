@@ -590,6 +590,8 @@ test "$(remote cargo run)" = native
 test "$("$distx" run --host localhost cargo check)" = native
 test "$(DISTX_REMOTE_CARGO=cargo remote cargo check)" = native
 printf '{\n' > "$config"
+test "$(remote --generic --sync cargo check)" = native
+test "$(build_remote --generic cargo build --release)" = native
 if remote cargo check; then exit 1; fi
 grep -q 'cargo.json' "$tmp/log"
 printf '{"test-host":null}\n' > "$config"

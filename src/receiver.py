@@ -1,6 +1,6 @@
 """Synchronize the worker tree, run the command and return its artifacts."""
 from contextlib import ExitStack
-from . import storage
+from . import adapters, storage
 import hashlib
 import selectors
 import subprocess
@@ -94,7 +94,7 @@ def request(line, stack):
 		with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), 'rb') as f:
 			return fingerprint(f) == local[2] and stamp(path) == info
 
-	(key, files, command, output, cargo, compress, version, local_outputs,
+	(key, files, command, output, parser, compress, version, local_outputs,
 		profile, reuse, kib, discover, automatic) = json.loads(line)
 	timings = dict(snapshot=0, check=0, chunks=0, compression=0) if profile else None
 	if persistent and version != sys.argv[1]:
@@ -161,12 +161,12 @@ def request(line, stack):
 	removed = old.keys() - files.keys()
 	if profile:
 		timings['validation'] = perf_counter() - start
-	# Cargo reports output paths after compilation. Hint with previous names so
-	# even interactive commands need no extra control messages on their stdin.
-	cargo_paths = project / 'cargo-outputs.json'
+	# Known output names let the client advertise delta bases up front.
 	candidates = [output] if output else []
-	if cargo and cargo_paths.exists():
-		candidates = json.loads(cargo_paths.read_bytes())
+	parse = adapters.PARSERS[parser] if parser else None
+	if parse:
+		hints = project / (parser + '-outputs.json')
+		candidates = load_outputs(hints) or []
 	if automatic or discover:
 		command_key = hashlib.sha256(json.dumps(command).encode()).hexdigest()
 		history = project / 'products' / command_key
@@ -230,7 +230,7 @@ def request(line, stack):
 			print(json.dumps(['done', 0, cache_update, timings]), flush=True)
 			return
 	# The build may truncate the old output in place. Keep verified bytes
-	# only for this request, with one shared limit across all Cargo outputs.
+	# only for this request, with one shared limit across all outputs.
 	previous = {}
 	if compress and local_outputs:
 		if profile:
@@ -274,27 +274,9 @@ def request(line, stack):
 		sys.stdout.buffer.write(data)
 		sys.stdout.buffer.flush()
 
-	def cargo_line(line, artifacts):
-		try:
-			record = json.loads(line)
-		except ValueError:
-			relay(line)
-			return
-		if record.get('reason') != 'compiler-artifact' or not record.get('executable'):
-			return
-		if not set(record['target']['kind']).intersection(('bin', 'example')):
-			return
-		name = os.path.relpath(record['executable'], root)
-		if name.startswith('target/'):
-			artifacts.add(name)
-		else:
-			relay(b'distx: skipping binary outside target/. Use --output for a custom path.\n', 'stderr')
-
 	result = None
 	artifacts = {output} if output else set()
 	def build():
-		if cargo:
-			command.insert(2, '--message-format=json-render-diagnostics')
 		if profile:
 			start = perf_counter()
 		with subprocess.Popen(command, cwd=root, stdin=command_input, stdout=subprocess.PIPE,
@@ -307,26 +289,23 @@ def request(line, stack):
 					data = key.fileobj.read1(65536)
 					if not data:
 						streams.unregister(key.fileobj)
-					elif cargo and key.data == 'stdout':
+					elif parse and key.data == 'stdout':
 						lines = (partial + data).split(b'\n')
 						partial = lines.pop()
 						for row in lines:
-							cargo_line(row + b'\n', artifacts)
+							parse(row + b'\n', root, artifacts, relay)
 					else:
 						relay(data, key.data)
 			if partial:
-				cargo_line(partial, artifacts)
+				parse(partial, root, artifacts, relay)
 			status = child.wait()
 			if profile:
 				print(json.dumps(['command', perf_counter() - start]), flush=True)
 			if status:
 				return status if status > 0 else 128 - status
 
-		if cargo and sorted(artifacts) != candidates:
-			with tempfile.NamedTemporaryFile(dir=project, mode='w', delete=False) as tmp:
-				json.dump(sorted(artifacts), tmp)
-			os.replace(tmp.name, cargo_paths)
-
+		if parse and sorted(artifacts) != candidates:
+			save_outputs(hints, sorted(artifacts))
 		return 0
 
 	def send_outputs():

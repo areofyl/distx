@@ -16,8 +16,8 @@
 #include <unistd.h>
 
 static int usage(const char *program) {
-	fprintf(stderr, "Usage: %s run [filters] [--verbose] [--profile] [--sync|--no-sync] [--output <path>|--reuse-output <path>] [--host <host>] <command> [args...]\n", program);
-	fprintf(stderr, "       %s build [filters] [--verbose] [--profile] [--report-only|--output <path>] [--host <host>] <command> [args...]\n", program);
+	fprintf(stderr, "Usage: %s run [filters] [--generic] [--verbose] [--profile] [--sync|--no-sync] [--output <path>|--reuse-output <path>] [--host <host>] <command> [args...]\n", program);
+	fprintf(stderr, "       %s build [filters] [--generic] [--verbose] [--profile] [--report-only|--output <path>] [--host <host>] <command> [args...]\n", program);
 	fprintf(stderr, "       %s connect|disconnect <host>\n", program);
 	fprintf(stderr, "       %s exec <host> <command> [args...]\n", program);
 	fprintf(stderr, "       %s ping <host> [-c count]\n", program);
@@ -29,8 +29,8 @@ static int usage(const char *program) {
 
 int main(int argc, char *argv[]) {
 	if (argc == 2 && strcmp(argv[1], "--help") == 0) {
-		puts("Usage: distx run [filters] [--verbose] [--profile] [--sync|--no-sync] [--output <path>|--reuse-output <path>] [--host <host>] <command> [args...]\n"
-			"       distx build [filters] [--verbose] [--profile] [--report-only|--output <path>] [--host <host>] <command> [args...]\n"
+		puts("Usage: distx run [filters] [--generic] [--verbose] [--profile] [--sync|--no-sync] [--output <path>|--reuse-output <path>] [--host <host>] <command> [args...]\n"
+			"       distx build [filters] [--generic] [--verbose] [--profile] [--report-only|--output <path>] [--host <host>] <command> [args...]\n"
 			"       distx connect|disconnect <host>\n"
 			"       distx exec <host> <command> [args...]\n"
 			"       distx ping <host> [-c count]\n"
@@ -55,6 +55,7 @@ int main(int argc, char *argv[]) {
 			"  --host <host>  Run via SSH or use localhost to run locally\n"
 			"  --sync         Sync the current directory before any remote command\n"
 			"  --no-sync      Run directly without workspace sync or compiler handling\n"
+			"  --generic      Bypass tool detection, argument changes and host mappings. Use --sync with run.\n"
 			"  --tracked      Only send files in the Git index, using their working copies\n"
 			"  --include PATH Only send named files or trees, including generated inputs (repeatable)\n"
 			"  --exclude PATH Omit a file or tree, even if tracked or included (repeatable)\n"
@@ -136,7 +137,7 @@ int main(int argc, char *argv[]) {
 	if (argc < 3 || (!preview && !build && strcmp(argv[1], "run") != 0))
 		return usage(argv[0]);
 
-	bool verbose = false, reuse = false;
+	unsigned flags = 0;
 	enum sync_mode sync = build ? SYNC_BUILD : SYNC_AUTO;
 	char *host = NULL;
 	char *output = NULL;
@@ -153,7 +154,10 @@ int main(int argc, char *argv[]) {
 		} else if (preview) {
 			break;
 		} else if (strcmp(argv[i], "--verbose") == 0) {
-			verbose = true;
+			flags |= WORKSPACE_VERBOSE;
+			i++;
+		} else if (!strcmp(argv[i], "--generic")) {
+			flags |= WORKSPACE_GENERIC;
 			i++;
 		} else if (!strcmp(argv[i], "--sync") || !strcmp(argv[i], "--no-sync")) {
 			if (sync != SYNC_AUTO)
@@ -169,7 +173,8 @@ int main(int argc, char *argv[]) {
 				return usage(argv[0]);
 			if (output || i + 1 >= argc || !argv[i + 1][0] || argv[i + 1][0] == '-')
 				return usage(argv[0]);
-			reuse = !strcmp(argv[i], "--reuse-output");
+			if (!strcmp(argv[i], "--reuse-output"))
+				flags |= WORKSPACE_REUSE;
 			output = argv[i + 1];
 			i += 2;
 		} else if (strcmp(argv[i], "--profile") == 0) {
@@ -195,7 +200,7 @@ int main(int argc, char *argv[]) {
 
 	if ((build && output) || (filtered && sync == SYNC_AUTO))
 		sync = SYNC_ON;
-	int status = run_job(host, &argv[i], argc - i, verbose, sync, output, reuse, &files);
+	int status = run_job(host, &argv[i], argc - i, flags, sync, output, &files);
 	free(files.rules);
 	return status;
 }

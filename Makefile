@@ -7,7 +7,7 @@ BINDIR ?= $(PREFIX)/bin
 INSTALL ?= install
 
 OBJECTS = build/main.o build/process.o build/compiler.o build/scheduler.o \
-	build/protocol.o build/worker.o build/session.o build/workspace.o build/scan.o
+	build/protocol.o build/worker.o build/adapters.o build/session.o build/workspace.o build/scan.o
 
 distx: $(OBJECTS)
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $^ $(BLAKE3_LIBS) $(LDLIBS)
@@ -50,11 +50,12 @@ build/main.o build/session.o build/scheduler.o build/scan.o: src/scan.h
 build/workspace.o: src/scan.h src/workspace.h src/process.h src/session.h build/sync.inc
 
 # Embed the helper so a standalone distx binary can run it on both machines.
-build/sync.inc: src/embed.py src/sync.py src/artifacts.py src/transfer.py src/receiver.py src/changes.py src/products.py src/storage.py | build
+build/sync.inc: src/embed.py src/sync.py src/artifacts.py src/transfer.py src/receiver.py src/changes.py src/products.py src/storage.py src/adapters.py | build
 	python3 $< > $@.tmp
 	mv $@.tmp $@
 build/process.o: src/process.h
 build/compiler.o: src/compiler.h src/process.h src/session.h
+build/adapters.o build/scheduler.o: src/adapters.h
 build/scheduler.o: src/scheduler.h src/compiler.h src/process.h src/workspace.h
 build/protocol.o build/worker.o: src/protocol.h
 build/session.o: src/session.h src/process.h src/protocol.h src/workspace.h

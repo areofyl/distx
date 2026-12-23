@@ -4,6 +4,7 @@
 
 #include "scheduler.h"
 #include "compiler.h"
+#include "adapters.h"
 #include "process.h"
 #include "workspace.h"
 
@@ -229,34 +230,23 @@ cleanup:
 	return status;
 }
 
-static bool build_command(char *args[]) {
-	const char *tool = strrchr(args[0], '/');
-	tool = tool ? tool + 1 : args[0];
-	if (!strcmp(tool, "make") || !strcmp(tool, "gmake") || !strcmp(tool, "ninja"))
-		return true;
-	if (!args[1])
-		return false;
-	bool build = !strcmp(args[1], "build") || !strcmp(args[1], "test");
-	if (!strcmp(tool, "cargo"))
-		return build || !strcmp(args[1], "check") || !strcmp(args[1], "run");
-	return !strcmp(tool, "go") && build;
-}
-
-int run_job(char *host, char *args[], int count, bool verbose, enum sync_mode sync, char *output, bool reuse, struct selection *files) {
-	struct job job = {.args = args, .verbose = verbose, .files = files, .count = count};
+int run_job(char *host, char *args[], int count, unsigned flags, enum sync_mode sync, char *output,
+		struct selection *files) {
+	struct job job = {.args = args, .verbose = flags & WORKSPACE_VERBOSE, .files = files, .count = count};
 	if (profiling())
 		job.started = now_ms();
 	job.output = output;
-	job.flags = (verbose ? WORKSPACE_VERBOSE : 0) | (profiling() ? WORKSPACE_PROFILE : 0) |
-		(reuse ? WORKSPACE_REUSE : 0) | (sync == SYNC_DISCOVER ? WORKSPACE_DISCOVER : 0) |
+	bool generic = flags & WORKSPACE_GENERIC;
+	job.flags = flags | (profiling() ? WORKSPACE_PROFILE : 0) |
+		(sync == SYNC_DISCOVER ? WORKSPACE_DISCOVER : 0) |
 		(sync == SYNC_BUILD ? WORKSPACE_AUTO_OUTPUTS : 0);
 	job.sync = output || sync == SYNC_ON || sync == SYNC_DISCOVER || sync == SYNC_BUILD ||
-		(sync == SYNC_AUTO && build_command(args));
+		(!generic && sync == SYNC_AUTO && auto_sync(args));
 	if (!host)
 		host = getenv("DISTX_HOST");
 	/* Only the pool may choose a local link or compiler probe. A pinned
 	 * command still runs on its requested host even without a C adapter. */
-	if (!job.sync && sync != SYNC_OFF && !can_distribute(args, count, &job.compile) && !(host && *host))
+	if (!generic && !job.sync && sync != SYNC_OFF && !can_distribute(args, count, &job.compile) && !(host && *host))
 		return run_on_host("localhost", &job);
 	if (host && *host) {
 		if (*host == '-') {

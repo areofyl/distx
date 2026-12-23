@@ -9,7 +9,8 @@ enum workspace_flags {
 	WORKSPACE_PROFILE = 2,
 	WORKSPACE_REUSE = 4,
 	WORKSPACE_DISCOVER = 8,
-	WORKSPACE_AUTO_OUTPUTS = 16
+	WORKSPACE_AUTO_OUTPUTS = 16,
+	WORKSPACE_GENERIC = 32
 };
 
 _Noreturn void exec_workspace_worker(char *host);
