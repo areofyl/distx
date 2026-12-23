@@ -5,8 +5,8 @@ Where you put distx in the build determines whether that command builds a projec
 
 | Invocation | Where the build runs | What crosses the network |
 | --- | --- | --- |
-| `distx run --host builder make -j8` | Make and its jobs run on `builder` | Project inputs, standard output and errors |
-| `make -j8 CC="distx run cc"` | Make runs locally and schedules eligible C compilations through distx | One source file and one object per remote compilation |
+| `distx run --sync --host builder make -j8` | Make and its jobs run on `builder` | Project inputs, standard output and errors |
+| `make -j8 CC="distx run --adapters cc"` | Make runs locally and schedules eligible C compilations through distx | One source file and one object per remote compilation |
 
 The first approach works across languages because the project's build tool handles dependencies and parallelism on the worker.
 The second can use several hosts in one build because Make starts a separate distx process for each compiler invocation.
@@ -14,7 +14,7 @@ The second can use several hosts in one build because Make starts a separate dis
 ## How a command gets a host
 
 The [scheduler](../src/scheduler.c) decides whether a command needs a workspace, qualifies for single-file C compilation or can run directly.
-In single-file mode, linking and unsupported invocations of `cc`, `gcc` and `clang` stay local.
+With a host pool and the single-file C adapter enabled, linking and unsupported invocations of `cc`, `gcc` and `clang` stay local.
 
 For other jobs, the scheduler uses an explicit host, a [configured pool](configuration.md#share-work-across-hosts) or the local machine.
 Pool jobs reserve slots using file locks shared by distx processes on the client.
@@ -27,9 +27,9 @@ A plain remote command such as `distx run --host builder hostname` goes through 
 
 Consider `distx run --host builder --output build/hello make build/hello` in a project with a Makefile and a C source file.
 
-1. The [C client](../src/workspace.c) scans the current directory and builds a manifest listing each eligible file's relative path, BLAKE3 hash, size and executable flag.
-2. The [Python helper](../src/sync.py) excludes Git-ignored files and the requested output, then sends the manifest or an update to a cached copy.
-3. The worker uses the client's hostname and absolute project path to find and lock the workspace.
+1. The [scanner](../src/scan.c) lists eligible files, applies Git ignores and records each file's size and executable flag.
+2. The [Python helper](../src/sync.py) excludes the requested output and sends a manifest or an update to a cached copy. Input hashes use BLAKE3 when available and SHA-256 otherwise.
+3. The worker locks the workspace using an ID the client derives from its hostname and absolute project path.
 4. It compares the manifest with its saved records and checks whether the files on disk have changed.
 5. It stages missing or changed files before updating the tree and removes inputs that disappeared from the manifest.
 6. It runs Make, forwards standard output and errors, and returns `build/hello` after success.
@@ -63,7 +63,7 @@ The optional [native chunk matcher](../src/chunks.c) accelerates the same bounda
 
 ## How single-file C compilation differs
 
-The [compiler wrapper](../src/compiler.c) sends one source file to a temporary directory on the worker.
+With `distx run --adapters`, the [C adapter](../src/adapters/compiler.c) sends one source file to a temporary directory on the worker.
 Setting `DISTX_REMOTE_CC` adds a local preprocessing step so the source includes the contents of local headers.
 The worker compiles the file and sends the object back through standard output, with diagnostics on standard error.
 The client installs the object after success and the worker removes its temporary directory.
