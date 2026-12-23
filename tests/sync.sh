@@ -46,6 +46,16 @@ chmod 000 "$project/sub/private file.cache"
 printf '%s  tracked.cache\n' "$empty" > "$tmp/expected"
 ./distx sync --dry-run "$project/sub/" > "$tmp/actual"
 cmp "$tmp/expected" "$tmp/actual"
+# A project's index outranks guesses about directory names and binary formats.
+mkdir -p "$project/sub/build" "$project/sub/target" "$project/sub/vendor"
+touch "$project/sub/build/options.mk" "$project/sub/target/board.c" "$project/sub/vendor/libfoo.a"
+cp ./distx "$project/sub/generator"
+git -C "$project" add -f sub/build sub/target sub/vendor sub/generator
+touch "$project/sub/target/cache" "$project/sub/.env"
+git -C "$project" add -f sub/.env
+./distx sync --dry-run "$project/sub" | cut -c67- > "$tmp/actual"
+printf '%s\n' build/options.mk generator target/board.c tracked.cache vendor/libfoo.a > "$tmp/expected"
+cmp "$tmp/expected" "$tmp/actual"
 mkdir "$tmp/bin"
 printf '#!/bin/sh\nexit 128\n' > "$tmp/bin/git"
 chmod +x "$tmp/bin/git"

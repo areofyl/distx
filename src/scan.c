@@ -17,6 +17,34 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+struct index_paths {
+	char **names;
+	size_t count;
+};
+
+static int compare_names(const void *a, const void *b) {
+	return strcmp(*(const char *const *)a, *(const char *const *)b);
+}
+
+/* Look up an exact file or the first tracked child of a directory. */
+static bool tracked(const struct index_paths *index, const char *name, bool directory) {
+	char prefix[PATH_MAX + 1];
+	if (directory) {
+		snprintf(prefix, sizeof(prefix), "%s/", name);
+		name = prefix;
+	}
+	size_t low = 0, high = index->count;
+	while (low < high) {
+		size_t mid = low + (high - low) / 2;
+		if (strcmp(index->names[mid], name) < 0)
+			low = mid + 1;
+		else
+			high = mid;
+	}
+	return low < index->count && (directory ? !strncmp(index->names[low], name, strlen(name)) :
+		!strcmp(index->names[low], name));
+}
+
 static bool build_directory(const char *name) {
 	return !strcmp(name, "build") || !strcmp(name, "target") ||
 		!strcmp(name, ".distx-test") || !strcmp(name, "__pycache__");
@@ -49,7 +77,7 @@ static void write_name(FILE *stream, const char *name) {
 	fputc('"', stream);
 }
 
-static int hash_file(const char *path, const char *relative, FILE *manifest, bool *first) {
+static int hash_file(const char *path, const char *relative, FILE *manifest, bool *first, bool input) {
 	int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
 	if (fd < 0) {
 		perror(path);
@@ -72,7 +100,7 @@ static int hash_file(const char *path, const char *relative, FILE *manifest, boo
 	bool executable = st.st_mode & (S_IXUSR | S_IXGRP | S_IXOTH);
 	size_t n = fread(buffer, 1, executable ? 4 : sizeof(buffer), file);
 	/* Keep executable scripts, but skip compiled ELF programs without a suffix. */
-	if (executable && n == 4 && !memcmp(buffer, "\177ELF", 4)) {
+	if (!input && executable && n == 4 && !memcmp(buffer, "\177ELF", 4)) {
 		fclose(file);
 		return 0;
 	}
@@ -116,7 +144,8 @@ static int hash_file(const char *path, const char *relative, FILE *manifest, boo
 	return 0;
 }
 
-static int scan_directory(char path[PATH_MAX], size_t prefix, FILE *paths) {
+static int scan_directory(char path[PATH_MAX], size_t prefix, FILE *paths,
+		const struct index_paths *index, bool generated) {
 	struct dirent **entries;
 	int count = scandir(path, &entries, NULL, alphasort);
 	if (count < 0) {
@@ -155,9 +184,12 @@ static int scan_directory(char path[PATH_MAX], size_t prefix, FILE *paths) {
 			status = 1;
 			break;
 		}
-		if (S_ISDIR(st.st_mode) && !build_directory(name))
-			status = scan_directory(path, prefix, paths);
-		else if (S_ISREG(st.st_mode) && !generated_file(name)) {
+		if (S_ISDIR(st.st_mode)) {
+			bool skip = generated || build_directory(name);
+			if (!skip || tracked(index, path + prefix, true))
+				status = scan_directory(path, prefix, paths, index, skip);
+		} else if (S_ISREG(st.st_mode) && ((!generated && !generated_file(name)) ||
+				tracked(index, path + prefix, false))) {
 			if (fprintf(paths, "%s%c", path + prefix, 0) < 0) {
 				perror("workspace paths");
 				status = 1;
@@ -201,16 +233,19 @@ static int in_worktree(const char *directory) {
 }
 
 /* Spool both sides so a large ignored tree cannot deadlock two pipes. */
-static int check_ignored(const char *directory, FILE *paths, FILE *ignored) {
+static int git_paths(const char *directory, FILE *paths, FILE *result, bool list) {
 	if (fseek(paths, 0, SEEK_SET))
 		return -1;
 	pid_t pid = fork();
 	if (pid < 0)
 		return -1;
 	if (!pid) {
-		if (dup2(fileno(paths), STDIN_FILENO) < 0 || dup2(fileno(ignored), STDOUT_FILENO) < 0)
+		if (dup2(fileno(paths), STDIN_FILENO) < 0 || dup2(fileno(result), STDOUT_FILENO) < 0)
 			_exit(127);
-		execlp("git", "git", "-C", directory, "check-ignore", "-z", "--stdin", (char *)NULL);
+		if (list)
+			execlp("git", "git", "-C", directory, "ls-files", "-z", "--cached", "--", ".", (char *)NULL);
+		else
+			execlp("git", "git", "-C", directory, "check-ignore", "-z", "--stdin", (char *)NULL);
 		perror("git");
 		_exit(127);
 	}
@@ -220,14 +255,43 @@ static int check_ignored(const char *directory, FILE *paths, FILE *ignored) {
 			return -1;
 	}
 	/* Git returns one when no paths matched. Other failures must stop the sync. */
-	if (!WIFEXITED(status) || WEXITSTATUS(status) > 1)
+	if (!WIFEXITED(status) || WEXITSTATUS(status) > (list ? 0 : 1))
 		return -1;
-	return fseek(ignored, 0, SEEK_SET);
+	return fseek(result, 0, SEEK_SET);
+}
+
+static int load_index(FILE *stream, struct index_paths *index) {
+	size_t allocated = 0;
+	for (;;) {
+		char *name = NULL;
+		size_t capacity = 0;
+		ssize_t n = getdelim(&name, &capacity, 0, stream);
+		if (n < 1 || name[n - 1]) {
+			free(name);
+			if (n >= 0 || !feof(stream))
+				return -1;
+			break;
+		}
+		if (index->count == allocated) {
+			allocated = allocated ? allocated * 2 : 128;
+			char **names = realloc(index->names, allocated * sizeof(*names));
+			if (!names) {
+				free(name);
+				return -1;
+			}
+			index->names = names;
+		}
+		index->names[index->count++] = name;
+	}
+	if (index->count)
+		qsort(index->names, index->count, sizeof(*index->names), compare_names);
+	return 0;
 }
 
 /* check-ignore emits the matching subset in input order. Keep names
  * NUL-delimited until we have excluded ignored files, before opening them. */
-static int hash_inputs(const char *directory, FILE *paths, FILE *ignored, FILE *manifest) {
+static int hash_inputs(const char *directory, FILE *paths, FILE *ignored, FILE *manifest,
+		const struct index_paths *index) {
 	if (fseek(paths, 0, SEEK_SET)) {
 		perror("workspace paths");
 		return 1;
@@ -256,7 +320,7 @@ static int hash_inputs(const char *directory, FILE *paths, FILE *ignored, FILE *
 			continue;
 		}
 		memcpy(path + prefix, name, length);
-		if (hash_file(path, name, manifest, &first))
+		if (hash_file(path, name, manifest, &first, tracked(index, name, false)))
 			goto done;
 	}
 	if (next >= 0 || !feof(ignored) || !feof(paths)) {
@@ -282,6 +346,7 @@ int scan_workspace(const char *directory, FILE *manifest) {
 		return 1;
 	}
 	memcpy(path, directory, length + 1);
+	struct index_paths index = {0};
 	FILE *paths = tmpfile();
 	FILE *ignored = tmpfile();
 	int status = 1;
@@ -289,19 +354,27 @@ int scan_workspace(const char *directory, FILE *manifest) {
 		perror("workspace paths");
 		goto done;
 	}
-	if (scan_directory(path, 0, paths))
-		goto done;
 	int git = in_worktree(directory);
-	if (git < 0 || (git && check_ignored(directory, paths, ignored))) {
+	if (git < 0 || (git && (git_paths(directory, paths, ignored, true) ||
+			load_index(ignored, &index) || ftruncate(fileno(ignored), 0) || fseek(ignored, 0, SEEK_SET)))) {
+		fprintf(stderr, "distx: cannot check ignored files or read the Git index\n");
+		goto done;
+	}
+	if (scan_directory(path, 0, paths, &index, false))
+		goto done;
+	if (git && git_paths(directory, paths, ignored, false)) {
 		fprintf(stderr, "distx: cannot check ignored files\n");
 		goto done;
 	}
-	status = hash_inputs(directory, paths, ignored, manifest);
+	status = hash_inputs(directory, paths, ignored, manifest, &index);
 	if (!manifest && fflush(stdout)) {
 		perror("workspace preview");
 		status = 1;
 	}
 done:
+	for (size_t i = 0; i < index.count; i++)
+		free(index.names[i]);
+	free(index.names);
 	if (ignored)
 		fclose(ignored);
 	if (paths)
