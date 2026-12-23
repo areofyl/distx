@@ -13,11 +13,12 @@ Before running a remote build, check the file list from `distx sync --dry-run .`
 ```sh
 distx run --host localhost hostname
 distx run --host builder hostname
-distx run --verbose --profile --host builder make -j8
+distx run --sync --verbose --profile --host builder make -j8
 ```
 
 The first two commands print a hostname without uploading files.
-The third syncs the project and runs the entire Make build on one worker.
+The third uses `--sync` to send the project and run the entire Make build on one worker.
+Use `distx build` to sync the project and [bring back build products](#bring-a-file-back).
 Use `--verbose` to see the selected host and transfer details, and `--profile` for stage timings.
 Both write to standard error.
 
@@ -49,64 +50,76 @@ Preview the files before sending a project to a worker.
 distx sync --dry-run .
 ```
 
-The preview lists BLAKE3 hashes and relative paths locally.
-It skips symlinks, Git-ignored files in a repository, and directories such as `.git`, `build` and `target`.
+The preview lists relative paths and BLAKE3 or SHA-256 hashes locally.
+It skips symlinks, Git-ignored files in a repository and private paths such as `.git` and `.env`.
+Generic mode can include generated files in `build` and `target`.
+Use `--tracked` for tracked files only or `--exclude build` to omit that directory.
+Apply the same filters to the preview and the build.
 Untracked files can still be included, so check the list for private files.
 
 Remote workspace builds require Python 3 on both machines and the project's build tools on the worker.
 The worker keeps build products between runs, and distx sends only changed inputs on subsequent builds.
 
-| Command | When distx syncs automatically |
+By default, `distx run` treats every tool name the same.
+Use `--sync` for any command that needs the project files.
+
+```sh
+distx run --host builder --sync sh build.sh
+distx run --host builder --sync cargo test
+```
+
+With the optional `--adapters` flag, `distx run` recognizes a few build tools.
+Preview the tool-specific exclusions with `distx sync --dry-run --adapters .`.
+
+| Command | When `distx run --adapters` syncs automatically |
 | --- | --- |
 | `make`, `gmake`, `ninja` | Any invocation |
 | `cargo` | `build`, `check`, `test` or `run` as the first argument |
 | `go` | `build` or `test` as the first argument |
 
-Use `--sync` for other commands, including shell scripts that need project files.
-Use `--no-sync` to skip workspace sync for a recognized build command.
-
-```sh
-distx run --host builder --sync sh build.sh
-distx run --host builder --no-sync make --version
-```
+Use `--no-sync` to run directly even with adapters enabled.
 
 ## Bring a file back
 
-Use `--output` to sync the project and copy one file back to the same relative path after a successful build.
+By default, `distx build` looks for new or changed executable files on the worker.
+Use `--report-only` to see what changed without downloading anything.
+Use `--output` to select a specific file, including a non-executable file such as a library.
+Repeat `--output` to request multiple files.
 This example assumes your Makefile has a `build/hello` target.
 
 ```sh
-distx run --host builder --output build/hello make build/hello
+distx build --host builder --output build/hello make build/hello
 ```
 
 Choose a path inside the project without symlinks or `..` components.
 The binary targets the worker's platform unless you cross-compile.
-Without an output option, Make leaves its files on the worker.
+For a build that leaves all products on the worker, use `distx run --sync`.
 
-By default, `cargo build` returns binaries and examples that Cargo reports under `target/`.
+To collect the binaries and examples Cargo reports under `target/`, enable the Cargo adapter.
 
 ```sh
-distx run --host builder cargo build --release
+distx build --adapters --host builder cargo build --release
 ```
 
-Specifying `--output`, `--reuse-output` or Cargo's `--message-format` disables automatic collection.
-Both output options imply sync and cannot be combined with each other or with `--no-sync`.
+Specifying `--output` or Cargo's `--message-format` disables Cargo report parsing.
+With `distx run`, both `--output` and [`--reuse-output`](#reuse-a-connection) imply sync.
 
 ## Distribute individual C compilations
 
 For a project whose Makefile uses `CC`, run Make locally and let distx schedule each eligible C compilation separately.
 
 ```sh
-DISTX_HOSTS="localhost/4 builder/8" make -j12 CC="distx run cc"
+DISTX_HOSTS="localhost/4 builder/8" make -j12 CC="distx run --adapters cc"
 ```
 
 The single-file path recognizes `cc`, `gcc` and `clang` with one C source, `-c` and a separate `-o` argument.
 By default, it sends just the source file and returns the object file.
-Compiler invocations such as linking and dependency generation with `-MMD` stay local in this mode, even with `--host`.
+With a host pool, linking and dependency generation with flags such as `-MMD` stay local.
+Setting `--host` or `DISTX_HOST` explicitly overrides this preference for `distx run --adapters`.
 
 ```sh
-distx run --host builder cc -c main.c -o main.o
-DISTX_REMOTE_CC=cc distx run --host builder cc -c main.c -o main.o
+distx run --adapters --host builder cc -c main.c -o main.o
+DISTX_REMOTE_CC=cc distx run --adapters --host builder cc -c main.c -o main.o
 ```
 
 The second command preprocesses locally so the worker receives the contents of local headers.
