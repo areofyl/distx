@@ -1,6 +1,7 @@
 """Synchronize the worker tree, run the command and return its artifacts."""
 from contextlib import ExitStack
 import fcntl
+import hashlib
 import selectors
 import subprocess
 import json
@@ -13,6 +14,7 @@ from time import perf_counter, sleep
 import zlib
 
 from .changes import report, snapshot
+from .products import load_outputs, save_outputs, select_products
 from .transfer import BLOCK, CACHE_SLOTS, PATCH_BUDGET, SIZE, fingerprint, read_exact
 from .transfer import compression_mode, receive_blocks, send_blocks, verified_basis
 
@@ -99,7 +101,8 @@ def request(line, stack):
 		with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), 'rb') as f:
 			return fingerprint(f) == local[2] and stamp(path) == info
 
-	key, files, command, output, cargo, compress, version, local_outputs, profile, reuse, kib, discover = json.loads(line)
+	(key, files, command, output, cargo, compress, version, local_outputs,
+		profile, reuse, kib, discover, automatic) = json.loads(line)
 	timings = dict(snapshot=0, check=0, chunks=0, compression=0) if profile else None
 	if persistent and version != sys.argv[1]:
 		sys.exit('distx: workspace worker changed. Disconnect and reconnect to update it.')
@@ -175,6 +178,12 @@ def request(line, stack):
 	candidates = [output] if output else []
 	if cargo and cargo_paths.exists():
 		candidates = json.loads(cargo_paths.read_bytes())
+	if automatic or discover:
+		command_key = hashlib.sha256(json.dumps(command).encode()).hexdigest()
+		history = project / 'products' / command_key
+		selected = load_outputs(history)
+		if automatic:
+			candidates = sorted(selected)
 	# Agree on the full-file codec in the existing sync handshake.
 	compress = compression_mode(compress)
 	print(json.dumps([needed, len(removed), candidates, compress]), flush=True)
@@ -293,9 +302,8 @@ def request(line, stack):
 			relay(b'distx: skipping binary outside target/. Use --output for a custom path.\n', 'stderr')
 
 	result = None
+	artifacts = {output} if output else set()
 	def build():
-		nonlocal result
-		artifacts = {output} if output else set()
 		if cargo:
 			command.insert(2, '--message-format=json-render-diagnostics')
 		if profile:
@@ -330,6 +338,10 @@ def request(line, stack):
 				json.dump(sorted(artifacts), tmp)
 			os.replace(tmp.name, cargo_paths)
 
+		return 0
+
+	def send_outputs():
+		nonlocal result
 		dest = PacedWriter(sys.stdout.buffer, kib) if kib else sys.stdout.buffer
 		for name in sorted(artifacts):
 			path = destination(name)
@@ -357,19 +369,30 @@ def request(line, stack):
 					previous=previous.get(name), flush_interval=8192)
 			if stamp(path) != info:
 				sys.exit('distx: output changed during transfer: ' + name)
-		return 0
 
 	# Snapshot after uploads and while holding the workspace lock. Keep the
 	# report on the diagnostic stream, including partial outputs on failure.
-	if discover:
+	if discover or automatic:
 		before = snapshot(root)
 	try:
 		status = build()
 	except OSError as e:
 		relay((f'distx: {e}\n').encode(), 'stderr')
 		status = 127 if isinstance(e, FileNotFoundError) else 126
-	if discover:
-		relay(report(before, snapshot(root)), 'stderr')
+	if discover or automatic:
+		after = snapshot(root)
+		if discover or status:
+			relay(report(before, after), 'stderr')
+		if not status:
+			products = select_products(root, before, after, files, selected)
+			if products != selected:
+				save_outputs(history, products)
+			if automatic:
+				artifacts.update(products)
+				if not artifacts:
+					relay(b'[distx] No build products detected. Use --output to select a file.\n', 'stderr')
+	if not status:
+		send_outputs()
 	last_result = result if status == 0 else None
 	print(json.dumps(['done', status, cache_update, timings]), flush=True)
 

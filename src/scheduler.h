@@ -3,7 +3,7 @@
 
 #include <stdbool.h>
 
-enum sync_mode { SYNC_AUTO, SYNC_ON, SYNC_OFF, SYNC_DISCOVER };
+enum sync_mode { SYNC_AUTO, SYNC_ON, SYNC_OFF, SYNC_DISCOVER, SYNC_BUILD };
 
 int run_job(char *host, char *args[], int count, bool verbose, enum sync_mode sync, char *output, bool reuse);
 

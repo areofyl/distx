@@ -8,6 +8,7 @@ import sys
 import tempfile
 from time import perf_counter
 
+from .products import eligible, load_outputs, save_outputs
 from .transfer import CACHE_SLOTS, SIZE, TimedStream, fingerprint, receive_blocks
 
 def output_path(name):
@@ -75,6 +76,32 @@ class ArtifactCache:
 def artifact_stamp(st):
 	return (st.st_dev, st.st_ino, st.st_mode, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
 
+class InstalledOutputs:
+	"""Only replace files the client installed and the user left untouched."""
+	def __init__(self, key, inputs, automatic):
+		self.path = Path.home() / '.distx' / 'outputs' / key
+		self.stamps = {}
+		for name, expected in load_outputs(self.path).items():
+			if not eligible(name):
+				continue
+			try:
+				current = artifact_stamp(os.lstat(name))
+			except (FileNotFoundError, NotADirectoryError):
+				continue
+			if list(current) == expected:
+				self.stamps[name] = current
+			# Don't upload a local edit as a build input and let Make
+			# mistake it for an up-to-date output. Leave it unverified.
+			if automatic or name in self.stamps:
+				inputs.pop(name, None)
+		self.inputs = inputs
+
+	def remember(self, names):
+		self.path.parent.parent.mkdir(mode=0o700, exist_ok=True)
+		for name in names:
+			self.stamps[name] = artifact_stamp(os.lstat(name))
+		save_outputs(self.path, self.stamps)
+
 def check_destination(name, expected):
 	path = output_path(name)
 	try:
@@ -109,10 +136,14 @@ def local_fingerprint(f, name, st, cache, verbose):
 			slot[:len(record)] = record
 	return digest, signatures
 
-def local_artifacts(candidates, output, cargo, cache, verbose):
+def local_artifacts(candidates, output, cargo, cache, verbose, installed=None):
 	known, stamps = {}, {}
 	for name in candidates:
-		if name != output and not (cargo and name.startswith('target/')):
+		if installed is not None:
+			if name not in installed.stamps:
+				continue
+			check_destination(name, installed.stamps[name])
+		elif name != output and not (cargo and name.startswith('target/')):
 			sys.exit('distx: unexpected output candidate')
 		path = output_path(name)
 		if not path.is_file():
@@ -131,7 +162,7 @@ def local_artifacts(candidates, output, cargo, cache, verbose):
 def report_time(label, seconds):
 	print(f'[distx] {label}: {seconds * 1000:.2f} ms', file=sys.stderr)
 
-def receive_outputs(proc, output, verbose, stamps, client, cache, profile, codec):
+def receive_outputs(proc, output, verbose, stamps, client, cache, profile, codec, installed=None):
 	# Stage beside the destination. A failed command or SSH connection must
 	# leave the last successful build untouched.
 	pending = {}
@@ -166,7 +197,10 @@ def receive_outputs(proc, output, verbose, stamps, client, cache, profile, codec
 					start = perf_counter()
 				name, size, executable = args
 				path = output_path(name)
-				expected = name == output if output else path.parts[0] == 'target'
+				if installed is not None:
+					expected = eligible(name) and name not in installed.inputs
+				else:
+					expected = name == output if output else path.parts[0] == 'target'
 				if name in pending or name in unchanged or name != str(path) or not expected:
 					sys.exit('distx: unexpected output: ' + name)
 				path.parent.mkdir(parents=True, exist_ok=True)
@@ -215,8 +249,13 @@ def receive_outputs(proc, output, verbose, stamps, client, cache, profile, codec
 			sys.exit('distx: workspace client disconnected')
 		if output and not pending and output not in unchanged:
 			sys.exit('distx: missing build output')
-		# Validate the whole batch before publishing any Cargo binary. A path
-		# we never fingerprinted can only be created, never overwritten.
+		# A different command may have produced the same output before. It
+		# wasn't a delta basis, but still has a verified local identity.
+		if installed is not None:
+			for name in pending:
+				if name in installed.stamps:
+					stamps[name] = installed.stamps[name]
+		# Validate the entire batch before publishing any file.
 		for name in unchanged:
 			check_destination(name, stamps[name])
 			if verbose:
@@ -240,10 +279,13 @@ def receive_outputs(proc, output, verbose, stamps, client, cache, profile, codec
 					print(f'[distx] Patched {patched} bytes of {name}', file=sys.stderr)
 				print(f'[distx] Retrieved {name} ({received} bytes transferred for {size} bytes, '
 					f'{reused} reused locally)', file=sys.stderr)
-		return 0
 	finally:
 		for tmp in pending.values():
 			try:
 				os.unlink(tmp)
 			except FileNotFoundError:
 				pass
+	# Removing the staging link changes the published inode's ctime.
+	if installed is not None and pending:
+		installed.remember(pending)
+	return 0

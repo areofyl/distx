@@ -132,7 +132,7 @@ static int pass_channel(int client, int channel) {
 
 /* The local helper reads the caller's descriptors from this private socket.
  * Only a missing session or an older broker may fall back to one-shot SSH. */
-int open_workspace(char *host, int manifest, bool discover) {
+int open_workspace(char *host, int manifest, char request) {
 	struct sockaddr_un addr = {0};
 	if (!session_address(host, &addr, false))
 		return -1;
@@ -141,9 +141,8 @@ int open_workspace(char *host, int manifest, bool discover) {
 		return -1;
 	signal(SIGPIPE, SIG_IGN);
 	char reply;
-	/* Old brokers ignore unknown requests. Fall back to one-shot SSH if
-	 * they would ignore discovery and download Cargo outputs instead. */
-	if (write(fd, discover ? "L" : "J", 1) != 1 || read(fd, &reply, 1) != 1 || reply != 'W') {
+	/* Require a broker that understands the selected build mode. */
+	if (write(fd, &request, 1) != 1 || read(fd, &reply, 1) != 1 || reply != 'W') {
 		close(fd);
 		return -1;
 	}
@@ -197,7 +196,7 @@ static void serve_session(char *host, int listener, const char *path, int ready)
 				disconnect = client;
 				break;
 			}
-			if (op == 'J' || op == 'L') {
+			if (op == 'J' || op == 'L' || op == 'A') {
 				if (workspace < 0)
 					helper = start_worker(host, &workspace, listener, client, true);
 				if (workspace >= 0 && (pass_channel(workspace, client) < 0 ||

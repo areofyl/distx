@@ -50,7 +50,7 @@ build/scan.o: src/scan.h
 build/workspace.o: src/scan.h src/workspace.h src/process.h src/session.h build/sync.inc
 
 # Embed the helper so a standalone distx binary can run it on both machines.
-build/sync.inc: src/embed.py src/sync.py src/artifacts.py src/transfer.py src/receiver.py src/changes.py | build
+build/sync.inc: src/embed.py src/sync.py src/artifacts.py src/transfer.py src/receiver.py src/changes.py src/products.py | build
 	python3 $< > $@.tmp
 	mv $@.tmp $@
 build/process.o: src/process.h

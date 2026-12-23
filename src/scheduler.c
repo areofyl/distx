@@ -29,7 +29,7 @@ struct job {
 };
 
 static int execute_job(char *host, const struct job *job) {
-	if (!strcmp(host, "localhost") && !(job->flags & WORKSPACE_DISCOVER))
+	if (!strcmp(host, "localhost") && !(job->flags & (WORKSPACE_DISCOVER | WORKSPACE_AUTO_OUTPUTS)))
 		return run_stage("Local execution", job->args, STDIN_FILENO, STDOUT_FILENO);
 	if (job->compile.src)
 		return compile_remote(host, job->args, job->count, &job->compile);
@@ -247,8 +247,9 @@ int run_job(char *host, char *args[], int count, bool verbose, enum sync_mode sy
 		job.started = now_ms();
 	job.output = output;
 	job.flags = (verbose ? WORKSPACE_VERBOSE : 0) | (profiling() ? WORKSPACE_PROFILE : 0) |
-		(reuse ? WORKSPACE_REUSE : 0) | (sync == SYNC_DISCOVER ? WORKSPACE_DISCOVER : 0);
-	job.sync = output || sync == SYNC_ON || sync == SYNC_DISCOVER ||
+		(reuse ? WORKSPACE_REUSE : 0) | (sync == SYNC_DISCOVER ? WORKSPACE_DISCOVER : 0) |
+		(sync == SYNC_BUILD ? WORKSPACE_AUTO_OUTPUTS : 0);
+	job.sync = output || sync == SYNC_ON || sync == SYNC_DISCOVER || sync == SYNC_BUILD ||
 		(sync == SYNC_AUTO && build_command(args));
 	if (!job.sync && !can_distribute(args, count, &job.compile))
 		return run_on_host("localhost", &job);

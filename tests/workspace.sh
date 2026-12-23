@@ -179,7 +179,7 @@ if grep -q 'Sync:' "$tmp/log"; then exit 1; fi
 	mkdir "$tmp/discovery"
 	cd "$tmp/discovery"
 	discover() {
-		"$distx" build --host test-host "$@" >"$tmp/result" 2>"$tmp/log" </dev/null
+		"$distx" build --report-only --host test-host "$@" >"$tmp/result" 2>"$tmp/log" </dev/null
 	}
 	printf input > source
 	cat > custom-tool <<'EOF'
@@ -215,6 +215,73 @@ EOF
 	"$distx" build --host localhost cp source local 2>"$tmp/log"
 	grep -qxF '[distx] Created local' "$tmp/log"
 	cmp source local
+)
+
+# An unknown tool can publish products without declaring their names.
+(
+	mkdir "$tmp/auto"
+	cd "$tmp/auto"
+	auto() {
+		"$distx" build --verbose --host test-host "$@" >"$tmp/result" 2>"$tmp/log" </dev/null
+	}
+	printf first > input
+	cat > maker <<'EOF'
+#!/bin/sh
+set -eu
+if cmp -s input tool; then echo cached; exit 0; fi
+mkdir -p build/obj target/deps .cache
+cp input tool
+chmod +x tool
+printf '\000asmtest' > build/module
+printf '\000asmtest' > web
+printf '\177ELF\002\001\000\000\000\000\000\000\000\000\000\000\001\000' > relocatable
+chmod +x relocatable
+printf archive > build/libsample.a
+printf log > build/log.txt
+for name in build/obj/helper target/deps/helper .cache/helper build/test.o; do
+	cp tool "$name"
+	chmod +x "$name"
+done
+ln -sf tool link
+EOF
+	chmod +x maker
+	auto ./maker
+	cmp input tool
+	test -x tool
+	test ! -e relocatable
+	test ! -x web
+	cmp web build/module
+	test "$(cat build/libsample.a)" = archive
+	test ! -e build/log.txt && test ! -e build/test.o && test ! -e build/obj
+	test ! -e target && test ! -e .cache && test ! -L link && test ! -e link
+	auto ./maker
+	grep -q '0 sent,' "$tmp/log"
+	grep -q 'download skipped' "$tmp/log"
+	rm tool
+	auto ./maker
+	grep -qx cached "$tmp/result"
+	cmp input tool
+	printf second > input
+	auto ./maker
+	cmp input tool
+	status=0
+	auto sh -c 'echo bad > tool; exit 19' || status=$?
+	test "$status" = 19
+	cmp input tool
+	auto --output build/log.txt sh -c 'cp tool other; chmod +x other'
+	test "$(cat build/log.txt)" = log
+	test ! -e other
+	auto true
+	grep -q 'No build products detected' "$tmp/log"
+	printf edited > tool
+	if auto ./maker; then exit 1; fi
+	grep -q '0 sent,' "$tmp/log"
+	grep -q 'refusing to overwrite unverified local output: tool' "$tmp/log"
+	test "$(cat tool)" = edited
+	printf mine > build/libsample.a
+	if auto sh -c 'echo new > build/libsample.a'; then exit 1; fi
+	grep -q 'refusing to overwrite unverified local output' "$tmp/log"
+	test "$(cat build/libsample.a)" = mine
 )
 
 # Keep command stdout separate from binary files. Preserve the previous output on failure.
@@ -473,11 +540,11 @@ printf '{"other":"missing"}\n' > "$config"
 test "$(remote cargo check)" = native
 printf '{"test-host":"%s/bin/cross cargo"}\n' "$tmp" > "$config"
 # Discovery leaves even Cargo's reported binaries on the worker.
-"$distx" build --host test-host cargo build --release </dev/null >"$tmp/result" 2>"$tmp/log"
+"$distx" build --report-only --host test-host cargo build --release </dev/null >"$tmp/result" 2>"$tmp/log"
 grep -q 'compiler-artifact' "$tmp/result"
 grep -qxF '[distx] Created target/arm64/release/example' "$tmp/log"
 test ! -e target/arm64/release/example
-remote cargo build --release
+"$distx" build --host test-host cargo build --release </dev/null >"$tmp/result" 2>"$tmp/log"
 test "$(cat target/arm64/release/example)" = cross
 test "$(remote cargo check 'two words')" = 'two words'
 test "$(remote "$tmp/bin/cargo" check)" = native

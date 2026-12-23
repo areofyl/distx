@@ -15,7 +15,7 @@ import threading
 from time import perf_counter
 import zlib
 
-from .artifacts import ArtifactCache, local_artifacts, output_path, receive_outputs, report_time
+from .artifacts import ArtifactCache, InstalledOutputs, local_artifacts, output_path, receive_outputs, report_time
 from .changes import local_build
 from .transfer import BLOCK, SIZE, compression_mode, read_exact, send_blocks
 
@@ -85,6 +85,12 @@ def workspace(manifest, host, flags, output, command, receiver, worker=None, cli
 	cargo = (not discover and not output and Path(command[0]).name == 'cargo' and command[1:2] == ['build']
 		and not any(arg.startswith('--message-format') for arg in command))
 	key = hashlib.sha256(os.fsencode(socket.gethostname() + '\0' + os.getcwd())).hexdigest()
+	# Previously returned binaries in the project root must not be uploaded
+	# as sources on the next sync, even when the caller switches commands.
+	automatic = bool(flags & 16) and not cargo
+	installed = InstalledOutputs(key, files, automatic)
+	if not automatic:
+		installed = None
 	compress = compression_mode('zstd') if os.environ.get('DISTX_COMPRESS') != '0' else None
 	kib = int(os.environ.get('DISTX_DOWNLOAD_KIB', '0'))
 	if profile and kib:
@@ -126,7 +132,8 @@ def workspace(manifest, host, flags, output, command, receiver, worker=None, cli
 			# Explicit rebuilds always run, including combined short options.
 			if any(arg == '--always-make' or re.match(r'^-[^-]*B', arg) for arg in command[1:]):
 				reuse = False
-		header = [key, update, command, output, cargo, compress, version, inline, profile, reuse, kib, discover]
+		header = [key, update, command, output, cargo, compress, version, inline, profile, reuse, kib,
+			discover, automatic]
 		proc.stdin.write(json.dumps(header).encode() + b'\n')
 		if worker is not None:
 			proc.stdin.write(digest)
@@ -151,7 +158,7 @@ def workspace(manifest, host, flags, output, command, receiver, worker=None, cli
 			print(f'[distx] Full-file compression: {compress or "off"}', file=sys.stderr)
 		if inline is None:
 			if not output:
-				known, stamps = local_artifacts(candidates, output, cargo, cache, verbose)
+				known, stamps = local_artifacts(candidates, output, cargo, cache, verbose, installed)
 			proc.stdin.write(json.dumps(known).encode() + b'\n')
 		sent = 0
 		for name in needed:
@@ -195,7 +202,8 @@ def workspace(manifest, host, flags, output, command, receiver, worker=None, cli
 			writer = os.dup(proc.stdin.fileno())
 			proc.stdin.close()
 			threading.Thread(target=forward_input, args=(writer,), daemon=True).start()
-		return receive_outputs(proc, output, verbose, stamps, client, cache, profile, compress)
+		return receive_outputs(proc, output, verbose or bool(flags & 16), stamps,
+			client, cache, profile, compress, installed)
 
 def receive_fd(sock, allow_eof=False):
 	tag, fds, _, _ = socket.recv_fds(sock, 1, 1)

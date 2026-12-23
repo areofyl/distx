@@ -133,7 +133,8 @@ static int process_workspace(char *host, char *args[], unsigned options, char *o
 		S_ISFIFO(input.st_mode) || S_ISSOCK(input.st_mode);
 	if (!streaming) {
 		double start = now_ms();
-		int session = open_workspace(host, fileno(manifest), options & WORKSPACE_DISCOVER);
+		char request = options & WORKSPACE_AUTO_OUTPUTS ? 'A' : options & WORKSPACE_DISCOVER ? 'L' : 'J';
+		int session = open_workspace(host, fileno(manifest), request);
 		if (session != -1) {
 			if (session < 0)
 				perror("workspace descriptors");
