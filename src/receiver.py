@@ -51,7 +51,11 @@ class Session:
 		# An inline output map (even an empty one) also promises empty stdin.
 		inline = local is not None
 		with tempfile.TemporaryDirectory(dir=tree.project) as directory:
+			if request.profile:
+				start = perf_counter()
 			inputs = Inputs(tree.project, Path(directory), files, needed)
+			if request.profile:
+				timings['lookup'] = perf_counter() - start
 			reply = Reply(uploads=inputs.uploads, removed=len(removed), candidates=build.candidates,
 				compress=compress, reused=len(needed) - len(inputs.uploads))
 			print(json.dumps(reply), flush=True)
@@ -59,8 +63,12 @@ class Session:
 				local = json.loads(self.source.readline())
 			cache_update = remember_signatures(self.signatures, local) if self.persistent else None
 			# Receive all changes before touching the previous build tree.
-			inputs.receive(self.source, compress, inline)
+			inputs.receive(self.source, compress, inline, timings)
+			if request.profile:
+				start = perf_counter()
 			current = tree.install(files, old, inputs, removed)
+			if request.profile:
+				timings['install'] = perf_counter() - start
 		if self.persistent:
 			self.manifest = Manifest(tree.identity(digest), files, current)
 

@@ -440,6 +440,7 @@ if remote --no-sync --output file true; then exit 1; fi
 test "$(cat "$tmp/result")" = result
 cmp "$distx" build/profile
 for stage in 'Local workspace scan' 'Workspace sync' 'Worker input validation' 'Remote command' \
+	'Worker cache lookup' 'Worker input receive' 'Worker cache publication' 'Worker tree installation' \
 	'Output retrieval (wall)' 'Worker chunking and matching' 'Worker compression' \
 	'Client output read' 'Local reconstruction and verification'; do
 	grep -Fq "$stage" "$tmp/log"

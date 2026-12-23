@@ -6,6 +6,7 @@ import os
 import shutil
 import stat
 import sys
+from time import perf_counter
 
 from .storage import ADDRESS, ObjectStore, collect_objects, object_pool, private_dir
 from .transfer import BLOCK, read_exact, receive_blocks
@@ -99,7 +100,8 @@ class Inputs:
 			if not restore(self.pins.path(address), self.targets[name], address, files[name][2]):
 				self.uploads.append(name)
 
-	def receive(self, source, codec, inline):
+	def receive(self, source, codec, inline, timings=None):
+		start = perf_counter() if timings is not None else None
 		for name in self.uploads:
 			address, _, size = self.files[name]
 			blob = self.blobs.path(address)
@@ -110,8 +112,13 @@ class Inputs:
 					sys.exit('distx: input checksum mismatch: ' + name)
 		if (self.uploads or not inline) and source.read(1) != b'!':
 			sys.exit('distx: incomplete workspace transfer')
+		if timings is not None:
+			timings['receive'] = perf_counter() - start
+			start = perf_counter()
 		if self.uploads:
 			self.publish()
+		if timings is not None:
+			timings['publish'] = perf_counter() - start
 		# A command can rewrite any input. Never hard-link it to an object or sibling.
 		for name, origin in self.copies.items():
 			shutil.copyfile(self.targets[origin], self.targets[name])

@@ -322,6 +322,9 @@ def receive_outputs(proc, requested, verbose, stamps, client, cache, profile, co
 				status, digests, timings = args
 				if profile:
 					report_time('Worker input validation (included in sync)', timings['validation'])
+					for key, label in [('lookup', 'cache lookup'), ('receive', 'input receive'),
+						('publish', 'cache publication'), ('install', 'tree installation')]:
+						report_time('Worker ' + label + ' (included in sync)', timings[key])
 				if output_start is not None and (pending or unchanged):
 					if timings['snapshot']:
 						report_time('Worker snapshot (included in sync)', timings['snapshot'])
