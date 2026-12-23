@@ -5,8 +5,9 @@ Run the commands in order in the same local shell.
 
 ## Build distx
 
-You'll need Git, GNU Make, a C compiler, Python 3, an SSH client and the libblake3 headers and library.
-The remote host needs `python3` and `cc` on its PATH.
+You'll need Git, GNU Make, a C compiler, Python 3 and an SSH client.
+See [installation](installation.md) for package commands and optional features.
+The remote host needs `python3` and `cc` on its PATH, plus `make` for the Makefile example.
 Only the optional persistent connection requires distx on the worker.
 
 If you already have a checkout, open it and skip the clone step.
@@ -24,16 +25,16 @@ make
 ## Check the worker
 
 Replace `builder` with your SSH alias or `user@host`.
-Check that SSH prints the worker's hostname and the paths to both tools.
+Check that SSH prints the worker's hostname and the paths to the tools.
 
 ```sh
 worker=builder
-ssh "$worker" 'hostname && command -v python3 && command -v cc'
+ssh "$worker" 'hostname && command -v python3 && command -v cc && command -v make'
 ```
 
 ## Compile and run
 
-distx syncs the current directory.
+`distx build` syncs the current directory to the worker before running your command.
 Use a temporary directory so the worker receives only the example source.
 Check that the preview lists just a hash and `test.c`.
 
@@ -46,7 +47,7 @@ demo=$(mktemp -d) && cp tests/test.c "$demo/" && cd "$demo"
 Run the compiler and the new program on the worker in one command.
 
 ```sh
-"$distx" run --verbose --host "$worker" --output hello sh -c 'cc test.c -o hello && ./hello'
+"$distx" build --verbose --host "$worker" --output hello sh -ec 'cc test.c -o hello; ./hello'
 ls -l hello
 ```
 
@@ -67,13 +68,14 @@ build/hello: test.c
 	$(CC) test.c -o build/hello
 EOF
 
-"$distx" run --verbose --host "$worker" --output build/hello make build/hello
+"$distx" build --verbose --host "$worker" --output build/hello make build/hello
 ls -l build/hello
 ```
 
 The argument after `make` selects the target, and `--output` names the file to bring back.
 For your own project, run `"$distx" sync --dry-run .` from its root to review the files before sending them.
 Then replace `make build/hello` with your build command and `--output build/hello` with the output path relative to the project root.
+For a command that needs no project files, use `distx run` as shown in the [usage guide](usage.md#run-a-command).
 
 ## Reuse a connection (optional)
 
@@ -84,7 +86,7 @@ From the demo directory, connect once, run as many builds as you need, then disc
 
 ```sh
 "$distx" connect "$worker"
-"$distx" run --verbose --host "$worker" --output build/hello make build/hello
+"$distx" build --verbose --host "$worker" --output build/hello make build/hello
 "$distx" disconnect "$worker"
 ```
 
