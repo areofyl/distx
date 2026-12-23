@@ -18,7 +18,6 @@ struct selection {
 
 int select_path(struct selection *files, const char *name, bool exclude);
 
-/* A NULL manifest prints the dry-run preview. */
 int scan_workspace(const char *directory, FILE *manifest, struct selection *files);
 
 #endif

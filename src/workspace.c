@@ -7,8 +7,6 @@
 #include "session.h"
 #include "scan.h"
 
-#include <arpa/inet.h>
-#include <blake3.h>
 #include <limits.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -25,30 +23,6 @@ static char sync_helper[] =
 _Noreturn void exec_workspace_worker(char *host) {
 	execlp("python3", "python3", "-I", "-c", sync_helper, "--serve", host, (char *)NULL);
 	_exit(127);
-}
-
-/* The helper excludes the output before returning the canonical
- * manifest to this process, which already links libblake3. */
-static bool hash_manifest(int fd, FILE *request) {
-	uint32_t length;
-	if (recv(fd, &length, sizeof(length), MSG_WAITALL) != sizeof(length))
-		return false;
-
-	blake3_hasher hasher;
-	blake3_hasher_init(&hasher);
-	unsigned char buffer[64 * 1024];
-	size_t remaining = ntohl(length);
-	while (remaining) {
-		size_t chunk = remaining < sizeof(buffer) ? remaining : sizeof(buffer);
-		ssize_t n = read(fd, buffer, chunk);
-		if (n <= 0)
-			return false;
-		blake3_hasher_update(&hasher, buffer, n);
-		remaining -= n;
-	}
-	unsigned char digest[BLAKE3_OUT_LEN];
-	blake3_hasher_finalize(&hasher, digest, sizeof(digest));
-	return fwrite(digest, 1, sizeof(digest), request) == sizeof(digest) && !fflush(request);
 }
 
 /* Keep local invocation data off the SSH connection. NUL separators preserve
@@ -82,8 +56,7 @@ static int connected_workspace(int fd, char *args[], const char *flags, char *ou
 		fprintf(request, "%s%c", *args, 0);
 
 	unsigned char status;
-	if (ferror(request) || fflush(request) || !hash_manifest(fd, request) ||
-		read(fd, &status, 1) != 1) {
+	if (ferror(request) || fflush(request) || read(fd, &status, 1) != 1) {
 		fprintf(stderr, "distx: local workspace helper failed\n");
 		status = 1;
 	}
@@ -133,8 +106,8 @@ static int process_workspace(char *host, char *args[], unsigned options, char *o
 		S_ISFIFO(input.st_mode) || S_ISSOCK(input.st_mode);
 	if (!streaming) {
 		double start = now_ms();
-		/* Require a helper that understands explicit inputs in the manifest. */
-		int session = open_workspace(host, fileno(manifest), 'F');
+		/* Require a helper that computes its own manifest digest. */
+		int session = open_workspace(host, fileno(manifest), 'H');
 		if (session != -1) {
 			if (session < 0)
 				perror("workspace descriptors");
@@ -170,7 +143,20 @@ int manage_workspaces(char *args[]) {
 }
 
 int preview_workspace(const char *directory, struct selection *files) {
-	return scan_workspace(directory, NULL, files);
+	FILE *manifest = tmpfile();
+	if (!manifest) {
+		perror("workspace preview");
+		return 1;
+	}
+	int status = scan_workspace(directory, manifest, files);
+	if (!status && !fseek(manifest, 0, SEEK_SET)) {
+		char *args[] = {"python3", "-I", "-c", sync_helper, "--preview", (char *)directory, NULL};
+		status = run_stage("Workspace preview", args, fileno(manifest), STDOUT_FILENO);
+	} else {
+		status = 1;
+	}
+	fclose(manifest);
+	return status;
 }
 
 int run_workspace(char *host, char *args[], unsigned flags, char *output, struct selection *files) {

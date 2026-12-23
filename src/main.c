@@ -2,6 +2,7 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 
+#include "../build/hash.h"
 #include "process.h"
 #include "protocol.h"
 #include "scheduler.h"
@@ -48,7 +49,11 @@ int main(int argc, char *argv[]) {
 			"  disconnect Close the session after the current command\n"
 			"  exec       Execute directly on one host without syncing or interpreting the command\n"
 			"  ping       Measure worker round trips in one session (default 1)\n"
-			"  sync       List BLAKE3 hashes and workspace paths locally without transferring files\n"
+#if DISTX_BLAKE3
+			"  sync       Preview BLAKE3 hashes and input paths locally\n"
+#else
+			"  sync       Preview SHA-256 hashes and input paths locally\n"
+#endif
 			"  workspace  Inspect caches or preview removal of idle trees, oldest first. --apply deletes.\n"
 			"  worker     Serve PING, EXEC, EXECV, EXECI and QUIT on stdin\n"
 			"\nOptions:\n"

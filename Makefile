@@ -1,6 +1,6 @@
 CFLAGS ?= -Wall -Wextra
 BLAKE3_CFLAGS ?= `pkg-config --cflags libblake3 2>/dev/null || true`
-BLAKE3_LIBS ?= `pkg-config --libs libblake3 2>/dev/null || echo -lblake3`
+BLAKE3_LIBS ?= `pkg-config --libs libblake3 2>/dev/null || true`
 
 RM ?= rm -f
 PREFIX ?= $(HOME)/.local
@@ -44,6 +44,17 @@ uninstall-chunks:
 test-chunks: build/chunks.so
 	@sh tests/chunks.sh
 
+# The workspace helper can hash inputs with hashlib when BLAKE3 is absent.
+.PHONY: check-hash
+check-hash:
+	@:
+build/hash.h: check-hash
+	@mkdir -p build
+	@if test -n "$(BLAKE3_LIBS)"; then echo '#define DISTX_BLAKE3 1'; else echo '#define DISTX_BLAKE3 0'; fi > $@.tmp
+	@cmp -s $@.tmp $@ || mv $@.tmp $@
+	@$(RM) $@.tmp
+
+build/main.o build/scan.o: build/hash.h
 build/scan.o: src/scan.c
 build/adapters.o: src/adapters.c
 build/protocol.o: src/protocol.c
@@ -92,7 +103,7 @@ $(TEST_OBJECTS): tests/test.c distx
 
 # Keep saved benchmark inputs and measurements in .distx-test subdirectories.
 clean:
-	$(RM) distx $(OBJECTS) build/sync.inc build/sync.inc.tmp build/chunks.so
+	$(RM) distx $(OBJECTS) build/hash.h build/hash.h.tmp build/sync.inc build/sync.inc.tmp build/chunks.so
 	$(RM) test test.o test-arm.o test.bc returned.o
 	$(RM) $(TEST_OBJECTS) .distx-test/check
 	$(RM) .distx-test/bench-*.o .distx-test/bench-*.c .distx-test/benchmark

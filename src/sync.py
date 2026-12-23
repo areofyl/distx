@@ -9,7 +9,7 @@ from pathlib import Path
 import socket
 import subprocess
 import sys
-import struct
+import stat
 import threading
 from time import perf_counter
 import zlib
@@ -19,6 +19,21 @@ from .artifacts import ArtifactCache, InstalledOutputs, local_artifacts, output_
 from .changes import local_build
 from .transfer import BLOCK, SIZE, compression_mode, read_exact, send_blocks
 
+def file_digest(name, size, mtime):
+	with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as f:
+		st = os.fstat(f.fileno())
+		if not stat.S_ISREG(st.st_mode) or st.st_size != size or st.st_mtime_ns != mtime:
+			sys.exit('distx: changed during scan: ' + name)
+		digest = hashlib.sha256()
+		for block in iter(lambda: f.read(131072), b''):
+			digest.update(block)
+		if os.fstat(f.fileno()).st_ctime_ns != st.st_ctime_ns:
+			sys.exit('distx: changed during hashing: ' + name)
+		return digest.hexdigest()
+
+def workspace_key():
+	return hashlib.sha256(os.fsencode(socket.gethostname() + '\0' + os.getcwd())).hexdigest()
+
 def read_manifest(fd):
 	with os.fdopen(fd, 'rb') as stream:
 		files = json.loads(os.fsdecode(stream.read()))
@@ -27,6 +42,8 @@ def read_manifest(fd):
 	for name, info in files.items():
 		seconds, nanos, selected = info.pop()
 		times[name] = (seconds, nanos)
+		if not info[0]:
+			info[0] = file_digest(name, info[2], seconds * 10**9 + nanos)
 		if selected:
 			inputs.add(name)
 	return files, times, inputs
@@ -70,7 +87,7 @@ def workspace(manifest, host, flags, output, command, receiver, worker=None, cli
 		files.pop(output, None)
 		known, stamps = local_artifacts([output], output, cache, verbose)
 	automatic = bool(flags & 16)
-	key = hashlib.sha256(os.fsencode(socket.gethostname() + '\0' + os.getcwd())).hexdigest()
+	key = workspace_key()
 	# Previously returned binaries in the project root must not be uploaded
 	# as sources on the next sync, even when the caller switches commands.
 	installed = InstalledOutputs(key, files, automatic, inputs)
@@ -96,10 +113,7 @@ def workspace(manifest, host, flags, output, command, receiver, worker=None, cli
 		if worker is not None:
 			# Exclude mtimes and sort paths so only build inputs affect the digest.
 			payload = json.dumps(files, sort_keys=True, separators=(',', ':')).encode()
-			client.sendall(struct.pack('!I', len(payload)) + payload)
-			digest = client.recv(32, socket.MSG_WAITALL)
-			if len(digest) != 32:
-				sys.exit('distx: missing manifest digest')
+			digest = hashlib.sha256(payload).digest()
 			snapshot = bytes.fromhex(key) + digest
 			update = cache.manifest_update(snapshot, files, payload)
 		parser = None
@@ -252,6 +266,13 @@ def serve(host, receiver):
 
 def main(receiver):
 	try:
+		if sys.argv[1] == '--preview':
+			os.chdir(sys.argv[2])
+			files, _, selected = read_manifest(0)
+			InstalledOutputs(workspace_key(), files, False, selected)
+			for name, info in files.items():
+				print(info[0], name, sep='  ')
+			return
 		if sys.argv[1] == '--storage':
 			def invoke(host, request):
 				ssh = ssh_command(host, receiver)

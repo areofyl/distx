@@ -4,7 +4,10 @@
 
 #include "scan.h"
 
+#include "../build/hash.h"
+#if DISTX_BLAKE3
 #include <blake3.h>
+#endif
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -144,19 +147,22 @@ static int hash_file(const char *path, const char *relative, FILE *manifest, boo
 
 	unsigned char buffer[64 * 1024];
 	bool executable = st.st_mode & (S_IXUSR | S_IXGRP | S_IXOTH);
-	size_t n = fread(buffer, 1, executable ? 4 : sizeof(buffer), file);
+	size_t n = fread(buffer, 1, executable ? 4 : DISTX_BLAKE3 ? sizeof(buffer) : 0, file);
 	/* Keep executable scripts, but skip compiled ELF programs without a suffix. */
 	if (!input && executable && n == 4 && !memcmp(buffer, "\177ELF", 4)) {
 		fclose(file);
 		return 0;
 	}
 
+	char hash[65] = "";
+#if DISTX_BLAKE3
 	blake3_hasher hasher;
 	blake3_hasher_init(&hasher);
 	while (n && !ferror(file)) {
 		blake3_hasher_update(&hasher, buffer, n);
 		n = fread(buffer, 1, sizeof(buffer), file);
 	}
+#endif
 	if (ferror(file)) {
 		perror(path);
 		fclose(file);
@@ -164,18 +170,17 @@ static int hash_file(const char *path, const char *relative, FILE *manifest, boo
 	}
 	fclose(file);
 
+#if DISTX_BLAKE3
 	unsigned char digest[BLAKE3_OUT_LEN];
 	blake3_hasher_finalize(&hasher, digest, sizeof(digest));
 	static const char hex[] = "0123456789abcdef";
-	char hash[2 * BLAKE3_OUT_LEN + 1];
 	for (size_t i = 0; i < sizeof(digest); i++) {
 		hash[2 * i] = hex[digest[i] >> 4];
 		hash[2 * i + 1] = hex[digest[i] & 15];
 	}
 	hash[sizeof(hash) - 1] = '\0';
 
-	if (!manifest)
-		return printf("%s  %s\n", hash, relative) < 0;
+#endif
 
 	if (!*first)
 		fputc(',', manifest);
@@ -359,8 +364,7 @@ static int hash_inputs(const char *directory, FILE *paths, FILE *ignored, FILE *
 	ssize_t length;
 	int status = 1;
 	bool first = true;
-	if (manifest)
-		fputc('{', manifest);
+	fputc('{', manifest);
 	while ((length = getdelim(&name, &capacity, 0, paths)) >= 0) {
 		if (name[length - 1] || (size_t)length > sizeof(path) - prefix) {
 			fprintf(stderr, "distx: invalid workspace path\n");
@@ -386,7 +390,7 @@ static int hash_inputs(const char *directory, FILE *paths, FILE *ignored, FILE *
 		fprintf(stderr, "distx: incomplete workspace path filter\n");
 		goto done;
 	}
-	if (manifest && fputc('}', manifest) == EOF) {
+	if (fputc('}', manifest) == EOF) {
 		perror("workspace manifest");
 		goto done;
 	}
@@ -430,10 +434,6 @@ int scan_workspace(const char *directory, FILE *manifest, struct selection *file
 		goto done;
 	}
 	status = hash_inputs(directory, paths, ignored, manifest, &index);
-	if (!manifest && fflush(stdout)) {
-		perror("workspace preview");
-		status = 1;
-	}
 done:
 	for (size_t i = 0; i < index.count; i++)
 		free(index.names[i]);

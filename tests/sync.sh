@@ -20,6 +20,15 @@ empty=af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262
 script=bc1f407a11c9377c8b9b13f956b279c8462775105eb958fc9ae3c40de87cc96e
 abc=6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85
 zeros=fc02ba2ff4f9ca8c129bff54c7ecde56bcc5c610ac5072932b2e067e53b62775
+if ./distx --help | grep -q SHA-256; then
+	hash() {
+		python3 -c 'import hashlib,sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())'
+	}
+	empty=$(hash </dev/null)
+	script=$(hash < "$root/configure")
+	abc=$(hash < "$root/src/file name.rs")
+	zeros=$(hash < "$root/test.c")
+fi
 printf '%s  %s\n' "$empty" .gitignore "$script" configure \
 	"$abc" 'src/file name.rs' "$zeros" test.c > "$tmp/expected"
 for directory in "$root" "$root/"; do
