@@ -274,9 +274,13 @@ def main(receiver):
 		if sys.argv[1] == '--preview':
 			os.chdir(sys.argv[2])
 			files = read_local(0)
-			_, selected = prepare_inputs(files, preview=True)
+			names_only = sys.argv[3:] == ['--print0']
+			if names_only:
+				selected = {name for name, explicit in files.items() if explicit}
+			else:
+				_, selected = prepare_inputs(files, preview=True)
 			InstalledOutputs(workspace_key(), files, selected)
-			if sys.argv[3:] == ['--print0']:
+			if names_only:
 				for name in files:
 					sys.stdout.buffer.write(os.fsencode(name) + b'\0')
 			else:

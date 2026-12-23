@@ -149,6 +149,16 @@ static int hash_file(const char *path, const char *relative, FILE *manifest, boo
 		}
 	}
 
+	if (!*first)
+		fputc(',', manifest);
+	*first = false;
+	write_json_string(manifest, relative);
+	/* The name preview needs only the selection bit to filter installed
+	 * products. Avoid hashing or passing file identities to the helper. */
+	if (index->files->format == SCAN_PREVIEW_PATHS) {
+		close(fd);
+		return fprintf(manifest, ":%d", input) < 0;
+	}
 	char hash[65] = "";
 #if DISTX_BLAKE3
 	FILE *file = fdopen(fd, "rb");
@@ -193,10 +203,6 @@ static int hash_file(const char *path, const char *relative, FILE *manifest, boo
 	close(fd);
 #endif
 
-	if (!*first)
-		fputc(',', manifest);
-	*first = false;
-	write_json_string(manifest, relative);
 	/* The local identity pins the scanned version until upload, even across a queue. */
 	if (fprintf(manifest, ":[\"%s\",%d,%jd,[%ju,%ju,%ju,%jd,%ld,%jd,%ld,%d]]",
 		hash, executable, (intmax_t)st.st_size, (uintmax_t)st.st_dev,
@@ -435,7 +441,7 @@ static int write_inputs(const char *directory, FILE *paths, FILE *ignored, FILE 
 	size_t matched = 0;
 	int status = 1;
 	bool first = true;
-	bool names_only = index->files->names_only;
+	bool names_only = index->files->format == SCAN_INVENTORY;
 	if (!names_only)
 		fputc('{', manifest);
 	while ((length = getdelim(&name, &capacity, 0, paths)) >= 0) {
@@ -539,7 +545,7 @@ done:
 }
 
 int scan_inventory(struct names *names) {
-	struct selection files = {.generic = true, .names_only = true};
+	struct selection files = {.generic = true, .format = SCAN_INVENTORY};
 	FILE *paths = tmpfile();
 	if (!paths) {
 		perror("input inventory");

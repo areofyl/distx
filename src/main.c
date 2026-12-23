@@ -164,7 +164,6 @@ int main(int argc, char *argv[]) {
 	}
 
 	bool preview = argc >= 4 && !strcmp(argv[1], "sync") && !strcmp(argv[2], "--dry-run");
-	bool print0 = false;
 	bool build = argc >= 3 && !strcmp(argv[1], "build");
 	if (argc < 3 || (!preview && !build && strcmp(argv[1], "run") != 0))
 		return usage(argv[0]);
@@ -176,7 +175,7 @@ int main(int argc, char *argv[]) {
 	int i = preview ? 3 : 2;
 	while (i < argc) {
 		if (preview && !strcmp(argv[i], "--print0")) {
-			print0 = true;
+			files.format = SCAN_PREVIEW_PATHS;
 			i++;
 		} else if (!strcmp(argv[i], "--tracked")) {
 			files.tracked_only = true;
@@ -248,7 +247,7 @@ int main(int argc, char *argv[]) {
 	}
 	files.generic = mode != ADAPTER_MODE;
 	if (preview) {
-		int status = i + 1 == argc ? preview_workspace(argv[i], &files, print0) : usage(argv[0]);
+		int status = i + 1 == argc ? preview_workspace(argv[i], &files) : usage(argv[0]);
 		free(files.rules);
 		return status;
 	}

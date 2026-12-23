@@ -239,6 +239,11 @@ multiple_outputs() (
 	' </dev/null
 	"$distx" sync --dry-run . > "$tmp/preview"
 	test ! -s "$tmp/preview"
+	"$distx" sync --dry-run --print0 . > "$tmp/preview"
+	test ! -s "$tmp/preview"
+	"$distx" sync --dry-run --print0 --include config.h . > "$tmp/preview"
+	printf 'config.h\0' > "$tmp/expected"
+	cmp "$tmp/expected" "$tmp/preview"
 	"$distx" run --host example --sync --verbose true </dev/null 2>"$tmp/log"
 	grep -q '0 sent, 0 unchanged, 0 removed, 0 reused' "$tmp/log"
 	"$distx" build "$@" sh -ec 'test "$(cat config.h)" = restored' </dev/null 2>"$tmp/log"

@@ -21,6 +21,8 @@ struct path_rule {
 
 enum output_mode { OUTPUT_EXPLICIT, OUTPUT_REUSE, OUTPUT_REPORT, OUTPUT_AUTO };
 
+enum scan_format { SCAN_MANIFEST, SCAN_INVENTORY, SCAN_PREVIEW_PATHS };
+
 struct selection {
 	const char *inputs_from;
 	struct path_rule *rules;
@@ -28,7 +30,8 @@ struct selection {
 	const char **outputs;
 	size_t output_count;
 	enum output_mode mode;
-	bool tracked_only, limited, verbose, generic, names_only;
+	enum scan_format format;
+	bool tracked_only, limited, verbose, generic;
 };
 
 int select_path(struct selection *files, const char *name, bool exclude);
