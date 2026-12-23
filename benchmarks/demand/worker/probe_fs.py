@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import stat
+import subprocess
 import sys
 import tempfile
 from time import monotonic
@@ -90,4 +91,8 @@ def main():
 		print(json.dumps(['done', result]), flush=True)
 
 if __name__ == '__main__':
-	main()
+	try:
+		main()
+	except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
+		print(json.dumps(['error', str(error)]), flush=True)
+		sys.exit(1)

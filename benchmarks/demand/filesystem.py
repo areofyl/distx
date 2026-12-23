@@ -24,6 +24,8 @@ def run(args):
 		proc.stdin.flush()
 		for line in proc.stdout:
 			kind, data = json.loads(line)
+			if kind == 'error':
+				raise RuntimeError(data)
 			if kind == 'done':
 				result = data
 				break
