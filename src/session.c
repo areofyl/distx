@@ -42,7 +42,9 @@ static pid_t start_worker(char *host, int *channel, int listener, int ready, boo
 		if (!strcmp(host, "localhost"))
 			_exit(run_worker());
 		execlp("ssh", "ssh", "-T", "--", host,
-			"if command -v distx >/dev/null; then exec distx worker; "
+			"if command -v distx-worker >/dev/null; then exec distx-worker; "
+			"elif command -v distx >/dev/null; then exec distx worker; "
+			"elif [ -x \"$HOME/.local/bin/distx-worker\" ]; then exec \"$HOME/.local/bin/distx-worker\"; "
 			"else exec \"$HOME/.local/bin/distx\" worker; fi", (char *)NULL);
 		perror("ssh");
 		_exit(1);

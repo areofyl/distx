@@ -21,6 +21,24 @@ install: distx
 uninstall:
 	$(RM) "$(DESTDIR)$(BINDIR)/distx"
 
+# Only the native session protocol is needed for ping, exec and remote C jobs.
+.PHONY: worker install-worker uninstall-worker test-worker
+worker: build/distx-worker
+
+build/distx-worker: src/worker.c src/protocol.h
+	@mkdir -p build
+	$(CC) $(CPPFLAGS) $(CFLAGS) -DDISTX_STANDALONE_WORKER $(LDFLAGS) -o $@ src/worker.c $(LDLIBS)
+
+install-worker: build/distx-worker
+	mkdir -p "$(DESTDIR)$(BINDIR)"
+	$(INSTALL) -m 755 build/distx-worker "$(DESTDIR)$(BINDIR)/distx-worker"
+
+uninstall-worker:
+	$(RM) "$(DESTDIR)$(BINDIR)/distx-worker"
+
+test-worker: distx build/distx-worker
+	sh tests/worker.sh
+
 $(OBJECTS):
 	@mkdir -p build
 	name=$(@F); $(CC) $(CPPFLAGS) $(BLAKE3_CFLAGS) $(CFLAGS) -c src/$${name%.o}.c -o $@
@@ -88,7 +106,7 @@ test-sync: distx
 	sh tests/workspace.sh
 	sh tests/workspace.sh --connected
 
-test: $(TEST_OBJECTS) test-sync
+test: $(TEST_OBJECTS) test-sync test-worker
 	$(TEST_CC) $(LDFLAGS) -o .distx-test/check $(TEST_OBJECTS) $(LDLIBS)
 	./.distx-test/check
 
@@ -103,7 +121,7 @@ $(TEST_OBJECTS): tests/test.c distx
 
 # Keep saved benchmark inputs and measurements in .distx-test subdirectories.
 clean:
-	$(RM) distx $(OBJECTS) build/hash.h build/hash.h.tmp build/sync.inc build/sync.inc.tmp build/chunks.so
+	$(RM) distx $(OBJECTS) build/hash.h build/hash.h.tmp build/sync.inc build/sync.inc.tmp build/chunks.so build/distx-worker
 	$(RM) test test.o test-arm.o test.bc returned.o
 	$(RM) $(TEST_OBJECTS) .distx-test/check
 	$(RM) .distx-test/bench-*.o .distx-test/bench-*.c .distx-test/benchmark

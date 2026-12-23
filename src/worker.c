@@ -197,3 +197,9 @@ int run_worker(void) {
 	}
 	return ferror(stdin) ? 1 : 0;
 }
+
+#ifdef DISTX_STANDALONE_WORKER
+int main(void) {
+	return run_worker();
+}
+#endif
