@@ -757,6 +757,26 @@ test ! -e "$WORKER/ran"
 if [ "${1:-}" = --connected ]; then
 	# Recover from a failed request without terminating the C session.
 	"$distx" ping test-host >/dev/null
+	# Losing the workspace receiver must retire its partial stream. A retry
+	# should use a fresh receiver without disconnecting the main session.
+	(
+		mkdir "$tmp/recovery"
+		cd "$tmp/recovery"
+		echo good > input
+		remote --output result sh -ec 'cp input result; echo "${TEST_RECEIVER_PID:?}"' > "$tmp/pid"
+		if remote --output result sh -ec '
+			echo partial > result
+			kill -KILL "${TEST_RECEIVER_PID:?}"
+			sleep 5
+		'; then exit 1; fi
+		cmp input result
+		echo new > input
+		remote --output result sh -ec 'test ! -e result; cp input result; echo "${TEST_RECEIVER_PID:?}"' > "$tmp/retry-pid"
+		grep -q 'persistent workspace worker' "$tmp/log"
+		test "$(cat "$tmp/pid")" != "$(cat "$tmp/retry-pid")"
+		cmp input result
+		"$distx" ping test-host >/dev/null
+	)
 	"$distx" disconnect test-host >/dev/null
 	trap 'rm -rf "$tmp"' EXIT
 	test ! -e "$HOME/.distx/test-host.sock"
