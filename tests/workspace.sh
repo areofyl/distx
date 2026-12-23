@@ -1,6 +1,6 @@
 #!/bin/sh
 set -eu
-unset MAKEFLAGS MAKELEVEL MFLAGS DISTX_DOWNLOAD_KIB
+unset MAKEFLAGS MAKELEVEL MFLAGS DISTX_DOWNLOAD_KIB DISTX_REMOTE_CARGO
 
 distx=$PWD/distx
 tmp=$(mktemp -d)
@@ -399,6 +399,50 @@ test ! -e target/debug/first
 test "$(cat target/debug/second)" = local
 test "$(ls -A target/debug)" = second
 rm cargo
+
+# Select the wrapper by SSH host on every request, including connected builds.
+mkdir -p "$HOME/.distx"
+config="$HOME/.distx/cargo.json"
+cat > "$tmp/bin/cargo" <<'EOF'
+#!/bin/sh
+echo native
+EOF
+cat > "$tmp/bin/cross cargo" <<'EOF'
+#!/bin/sh
+set -eu
+case "$1" in
+	check) printf '%s\n' "$2" ;;
+	build)
+		test "$2" = --message-format=json-render-diagnostics
+		test "$3" = --release
+		mkdir -p target/arm64/release
+		printf cross > target/arm64/release/example
+		printf '{"reason":"compiler-artifact","target":{"kind":["bin"]},"executable":"%s/target/arm64/release/example"}\n' "$PWD"
+		;;
+	*) exit 1 ;;
+esac
+EOF
+chmod +x "$tmp/bin/cargo" "$tmp/bin/cross cargo"
+printf '{"other":"missing"}\n' > "$config"
+test "$(remote cargo check)" = native
+printf '{"test-host":"%s/bin/cross cargo"}\n' "$tmp" > "$config"
+remote cargo build --release
+test "$(cat target/arm64/release/example)" = cross
+test "$(remote cargo check 'two words')" = 'two words'
+test "$(remote "$tmp/bin/cargo" check)" = native
+test "$(remote cargo run)" = native
+test "$("$distx" run --host localhost cargo check)" = native
+test "$(DISTX_REMOTE_CARGO=cargo remote cargo check)" = native
+printf '{\n' > "$config"
+if remote cargo check; then exit 1; fi
+grep -q 'cargo.json' "$tmp/log"
+printf '{"test-host":null}\n' > "$config"
+if remote cargo check; then exit 1; fi
+grep -q 'cargo.json' "$tmp/log"
+if [ "${1:-}" = --connected ]; then
+	grep -q 'persistent workspace worker' "$tmp/log"
+fi
+rm "$config" "$tmp/bin/cargo" "$tmp/bin/cross cargo"
 
 # Cargo reports fresh binaries even on a cached rebuild.
 if command -v cargo >/dev/null && command -v rustc >/dev/null; then

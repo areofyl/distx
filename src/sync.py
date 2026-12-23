@@ -52,6 +52,24 @@ def forward_input(fd):
 def ssh_command(host, receiver):
 	return ['ssh', '-T', '--', host, 'python3 -I -c ' + shlex.quote(receiver)]
 
+def remote_cargo(host):
+	override = os.environ.get('DISTX_REMOTE_CARGO')
+	if override:
+		return override
+	path = Path.home() / '.distx' / 'cargo.json'
+	try:
+		tools = json.loads(path.read_text(encoding='utf-8'))
+	except FileNotFoundError:
+		return 'cargo'
+	except ValueError as error:
+		raise ValueError(f'{path}: {error}') from error
+	if not isinstance(tools, dict):
+		raise ValueError(f'{path}: expected a map of SSH hosts to Cargo executables')
+	tool = tools.get(host, 'cargo')
+	if not isinstance(tool, str) or not tool.strip() or '\0' in tool:
+		raise ValueError(f'{path}: expected a Cargo executable for {host}')
+	return tool
+
 def workspace(manifest, host, flags, output, command, receiver, worker=None, client=None, cache=None):
 	verbose = bool(flags & 1)
 	profile = bool(flags & 2)
@@ -91,6 +109,16 @@ def workspace(manifest, host, flags, output, command, receiver, worker=None, cli
 				sys.exit('distx: missing manifest digest')
 			snapshot = bytes.fromhex(key) + digest
 			update = cache.manifest_update(snapshot, files, payload)
+		# Detect Cargo artifacts using the original command. A wrapper can have
+		# any name, and its path must be part of the worker's output reuse key.
+		if command[0] == 'cargo' and len(command) > 1 and command[1] in ('build', 'check'):
+			try:
+				command[0] = remote_cargo(host)
+			except (OSError, ValueError) as error:
+				print(f'distx: {error}', file=sys.stderr)
+				return 1
+			if verbose:
+				print(f'[distx] Remote Cargo: {command[0]}', file=sys.stderr)
 		reuse = bool(flags & 4) and inline is not None
 		if reuse and Path(command[0]).name in ('make', 'gmake'):
 			# Explicit rebuilds always run, including combined short options.
