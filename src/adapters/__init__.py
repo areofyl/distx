@@ -40,6 +40,19 @@ def force_build(command):
 	return Path(command[0]).name in ('make', 'gmake') and any(
 		arg == '--always-make' or re.match(r'^-[^-]*B', arg) for arg in command[1:])
 
+def product_identity(command):
+	# A leading Make job count may change between builds of the same targets.
+	# Only normalize output discovery history, never the command itself.
+	if Path(command[0]).name not in ('make', 'gmake'):
+		return command
+	args = command.copy()
+	if len(args) > 1 and re.fullmatch(r'(-j|--jobs=)[1-9][0-9]*', args[1]):
+		args[1] = None
+	elif (len(args) > 2 and args[1] in ('-j', '--jobs') and
+			re.fullmatch(r'[1-9][0-9]*', args[2])):
+		args[1:3] = [None]
+	return args
+
 def cargo_line(line, root, artifacts, relay):
 	try:
 		record = json.loads(line)

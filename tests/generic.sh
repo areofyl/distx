@@ -244,16 +244,51 @@ for attempt in 1 2; do
 	grep -q 'input changed type on worker: source' "$tmp/log"
 done
 
-# Only a job-count change should keep the same product history.
+# Generic arguments are opaque. These switches select different products.
 mkdir "$tmp/history"
 cd "$tmp/history"
-printf 'tool:\n\tprintf ok > tool && chmod +x tool\nother:\n\t@true\n' > Makefile
-"$distx" build --host example make -j2 </dev/null 2>"$tmp/log"
-mv tool "$tmp/original-tool"
-"$distx" build --host example make -j4 other </dev/null 2>"$tmp/log"
-test ! -e tool
-"$distx" build --host example make -j4 </dev/null 2>"$tmp/log"
-cmp tool "$tmp/original-tool"
+cat > generator <<'SH'
+#!/bin/sh
+set -eu
+case "$*" in
+	-j1) output=first ;;
+	-j2) output=second ;;
+	'--jobs 3') output=third ;;
+	--jobs=4) output=fourth ;;
+	*) exit 1 ;;
+esac
+if ! test -e "$output"; then
+	printf '%s' "$*" > "$output"
+	chmod +x "$output"
+fi
+SH
+chmod +x generator
+check_product() {
+	expected=$1
+	shift
+	"$distx" build --host example ./generator "$@" </dev/null 2>"$tmp/log"
+	test "$(cat "$expected")" = "$*"
+	mv "$expected" "$tmp/last-product"
+	test "$(ls)" = generator
+}
+check_product first -j1
+check_product second -j2
+check_product third --jobs 3
+check_product fourth --jobs=4
+check_product first -j1
+
+# Only the optional Make adapter shares history across job counts.
+if [ "$1" = 1 ]; then
+	mkdir "$tmp/jobs"
+	cd "$tmp/jobs"
+	printf 'tool:\n\tprintf ok > tool && chmod +x tool\nother:\n\t@true\n' > Makefile
+	"$distx" build --adapters --host example make -j2 </dev/null 2>"$tmp/log"
+	mv tool "$tmp/original-tool"
+	"$distx" build --adapters --host example make -j4 other </dev/null 2>"$tmp/log"
+	test ! -e tool
+	"$distx" build --adapters --host example make -j4 </dev/null 2>"$tmp/log"
+	cmp tool "$tmp/original-tool"
+fi
 
 # A signal must mean the same thing locally and through the worker.
 mkdir "$tmp/signals"
