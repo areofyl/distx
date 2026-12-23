@@ -1,6 +1,5 @@
 """Observe opens of eligible, pre-existing project files on Linux."""
 import ctypes
-import json
 import os
 import select
 import struct
@@ -62,7 +61,8 @@ def observe(libc, fd, files, command):
 def main():
 	manifest, output, *command = sys.argv[1:]
 	with os.fdopen(int(manifest), 'rb') as source:
-		files = set(json.loads(os.fsdecode(source.read())))
+		files = set(os.fsdecode(source.read()).split('\0'))
+		files.discard('')
 	if os.path.lexists(output):
 		sys.exit('distx: input list already exists: ' + output)
 	libc = ctypes.CDLL(None, use_errno=True)

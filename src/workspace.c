@@ -183,7 +183,7 @@ int record_inputs(char *args[]) {
 	static char recorder[] =
 #include "../build/record.inc"
 	;
-	struct selection files = {.generic = true};
+	struct selection files = {.generic = true, .names_only = true};
 	FILE *manifest = tmpfile();
 	if (!manifest) {
 		perror("input inventory");

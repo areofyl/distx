@@ -19,7 +19,7 @@ struct selection {
 	const char **outputs;
 	size_t output_count;
 	enum output_mode mode;
-	bool tracked_only, limited, verbose, generic;
+	bool tracked_only, limited, verbose, generic, names_only;
 };
 
 int select_path(struct selection *files, const char *name, bool exclude);

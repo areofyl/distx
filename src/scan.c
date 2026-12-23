@@ -416,7 +416,7 @@ static int load_inputs(const char *path, struct names *inputs) {
 
 /* check-ignore emits the matching subset in input order. Keep names
  * NUL-delimited until we have excluded ignored files, before opening them. */
-static int hash_inputs(const char *directory, FILE *paths, FILE *ignored, FILE *manifest,
+static int write_inputs(const char *directory, FILE *paths, FILE *ignored, FILE *manifest,
 		const struct index_paths *index) {
 	if (fseek(paths, 0, SEEK_SET)) {
 		perror("workspace paths");
@@ -435,7 +435,9 @@ static int hash_inputs(const char *directory, FILE *paths, FILE *ignored, FILE *
 	size_t matched = 0;
 	int status = 1;
 	bool first = true;
-	fputc('{', manifest);
+	bool names_only = index->files->names_only;
+	if (!names_only)
+		fputc('{', manifest);
 	while ((length = getdelim(&name, &capacity, 0, paths)) >= 0) {
 		if (name[length - 1] || (size_t)length > sizeof(path) - prefix) {
 			fprintf(stderr, "distx: invalid workspace path\n");
@@ -448,8 +450,16 @@ static int hash_inputs(const char *directory, FILE *paths, FILE *ignored, FILE *
 		}
 		memcpy(path + prefix, name, length);
 		selected(index->files, name, false, true);
-		if (hash_file(path, name, manifest, &first, index))
+		/* Recording needs the eligible paths before the build, without reading
+		 * every file in a potentially very large source tree. */
+		if (names_only) {
+			if (fwrite(name, 1, length, manifest) != (size_t)length) {
+				perror("input inventory");
+				goto done;
+			}
+		} else if (hash_file(path, name, manifest, &first, index)) {
 			goto done;
+		}
 		matched++;
 	}
 	if (index->inputs.count && matched != index->inputs.count) {
@@ -468,7 +478,7 @@ static int hash_inputs(const char *directory, FILE *paths, FILE *ignored, FILE *
 		fprintf(stderr, "distx: incomplete workspace path filter\n");
 		goto done;
 	}
-	if (fputc('}', manifest) == EOF) {
+	if (!names_only && fputc('}', manifest) == EOF) {
 		perror("workspace manifest");
 		goto done;
 	}
@@ -513,7 +523,7 @@ int scan_workspace(const char *directory, FILE *manifest, struct selection *file
 		fprintf(stderr, "distx: cannot check ignored files\n");
 		goto done;
 	}
-	status = hash_inputs(directory, paths, ignored, manifest, &index);
+	status = write_inputs(directory, paths, ignored, manifest, &index);
 	if (!status && ferror(manifest)) {
 		perror("workspace manifest");
 		status = 1;
