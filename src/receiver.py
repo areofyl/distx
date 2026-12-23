@@ -1,6 +1,5 @@
 """Synchronize the worker tree, run the command and return its artifacts."""
 from contextlib import ExitStack
-from . import adapters, storage
 import hashlib
 import selectors
 import subprocess
@@ -13,8 +12,10 @@ import tempfile
 from time import perf_counter, sleep
 import zlib
 
+from . import storage
 from .changes import report, snapshot
 from .products import load_outputs, save_outputs, select_products
+from .hooks import adapters
 from .transfer import BLOCK, CACHE_SLOTS, PATCH_BUDGET, SIZE, fingerprint, read_exact
 from .transfer import compression_mode, receive_blocks, send_blocks, verified_basis
 

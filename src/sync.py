@@ -14,9 +14,10 @@ import threading
 from time import perf_counter
 import zlib
 
-from . import adapters, storage
+from . import storage
 from .artifacts import ArtifactCache, InstalledOutputs, local_artifacts, output_path, receive_outputs, report_time
 from .changes import local_build
+from .hooks import adapters
 from .transfer import BLOCK, SIZE, compression_mode, read_exact, send_blocks
 
 def file_digest(name, size, mtime):
@@ -79,7 +80,7 @@ def workspace(manifest, host, flags, output, command, receiver, worker=None, cli
 	verbose = bool(flags & 1)
 	profile = bool(flags & 2)
 	discover = bool(flags & 8)
-	generic = bool(flags & 32)
+	generic = adapters is None or bool(flags & 32)
 	if profile:
 		start = perf_counter()
 	files, times, inputs = read_manifest(manifest)

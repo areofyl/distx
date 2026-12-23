@@ -5,7 +5,6 @@
 #include "scan.h"
 #include "hooks.h"
 
-#include "../build/hash.h"
 #if DISTX_BLAKE3
 #include <blake3.h>
 #endif

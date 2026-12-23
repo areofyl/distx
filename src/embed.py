@@ -1,5 +1,6 @@
 """Package the client and SSH receiver for python3 -I -c without project imports."""
 import json
+import sys
 from pathlib import Path
 
 # Keep modules in separate namespaces and preserve filenames in tracebacks.
@@ -21,7 +22,11 @@ def load_source(name):
 	return f'load({name!r}, {source!r})'
 
 def main():
-	modules = ('products', 'storage', 'adapters', 'transfer', 'changes')
+	modules = ['products', 'storage', 'transfer', 'changes']
+	enabled = sys.argv[1] == '1' if len(sys.argv) > 1 else Path(__file__).with_name('adapters').is_dir()
+	if enabled:
+		modules.append('adapters')
+	modules.append('hooks')
 	common = BOOTSTRAP + ''.join(load_source(name) + '\n' for name in modules)
 	receiver = common + load_source('receiver') + '.main()\n'
 	client = common + load_source('artifacts') + '\n' + load_source('sync') + f'.main({receiver!r})\n'

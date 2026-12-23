@@ -2,7 +2,6 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 
-#include "../build/hash.h"
 #include "hooks.h"
 #include "process.h"
 #include "protocol.h"
@@ -90,6 +89,8 @@ int main(int argc, char *argv[]) {
 			"                 Example: DISTX_HOSTS=\"localhost/4 foo/8\"");
 		if (tools.help)
 			fputs(tools.help, stdout);
+		else
+			puts("\nGeneric-only build. Use build or run --sync to send a workspace.");
 		return 0;
 	}
 
@@ -138,11 +139,11 @@ int main(int argc, char *argv[]) {
 	if (argc < 3 || (!preview && !build && strcmp(argv[1], "run") != 0))
 		return usage(argv[0]);
 
-	unsigned flags = 0;
+	unsigned flags = DISTX_ADAPTERS ? 0 : WORKSPACE_GENERIC;
 	enum sync_mode sync = build ? SYNC_BUILD : SYNC_AUTO;
 	char *host = NULL;
 	char *output = NULL;
-	struct selection files = {0};
+	struct selection files = {.generic = !DISTX_ADAPTERS};
 	int i = preview ? 3 : 2;
 	while (i < argc) {
 		if (!strcmp(argv[i], "--tracked")) {

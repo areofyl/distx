@@ -107,7 +107,7 @@ static int process_workspace(char *host, char *args[], unsigned options, char *o
 	if (!streaming) {
 		double start = now_ms();
 		/* Require a helper that understands generic file selection. */
-		int session = open_workspace(host, fileno(manifest), 'T');
+		int session = open_workspace(host, fileno(manifest), WORKSPACE_REQUEST);
 		if (session != -1) {
 			if (session < 0)
 				perror("workspace descriptors");

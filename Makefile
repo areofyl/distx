@@ -9,7 +9,12 @@ INSTALL ?= install
 
 OBJECTS = build/main.o build/process.o build/scheduler.o \
 	build/protocol.o build/worker.o build/session.o build/workspace.o build/scan.o
-ADAPTER_OBJECTS = build/compiler.o build/tools.o
+# Override with ADAPTERS=0 to build only the generic command and workspace paths.
+HAVE_ADAPTERS != if test -d src/adapters; then echo 1; else echo 0; fi
+ADAPTERS ?= $(HAVE_ADAPTERS)
+ADAPTER_OBJECTS_1 = build/compiler.o build/tools.o
+ADAPTER_PY_1 = src/adapters/__init__.py
+ADAPTER_OBJECTS = $(ADAPTER_OBJECTS_$(ADAPTERS))
 
 distx: $(OBJECTS) $(ADAPTER_OBJECTS)
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(OBJECTS) $(ADAPTER_OBJECTS) $(BLAKE3_LIBS) $(LDLIBS)
@@ -64,16 +69,18 @@ test-chunks: build/chunks.so
 	@sh tests/chunks.sh
 
 # The workspace helper can hash inputs with hashlib when BLAKE3 is absent.
-.PHONY: check-hash
-check-hash:
+.PHONY: check-config
+check-config:
 	@:
-build/hash.h: check-hash
+build/config.h: check-config
 	@mkdir -p build
 	@if test -n "$(BLAKE3_LIBS)"; then echo '#define DISTX_BLAKE3 1'; else echo '#define DISTX_BLAKE3 0'; fi > $@.tmp
+	@case "$(ADAPTERS)" in 0|1) echo '#define DISTX_ADAPTERS $(ADAPTERS)' >> $@.tmp ;; \
+		*) echo "ADAPTERS must be 0 or 1" >&2; exit 1 ;; esac
 	@cmp -s $@.tmp $@ || mv $@.tmp $@
 	@$(RM) $@.tmp
 
-build/main.o build/scan.o: build/hash.h
+build/main.o build/scan.o build/scheduler.o build/workspace.o build/session.o: build/config.h
 build/scan.o: src/scan.c
 build/protocol.o: src/protocol.c
 build/worker.o: src/worker.c
@@ -82,15 +89,15 @@ build/main.o build/session.o build/scheduler.o build/scan.o: src/scan.h
 build/workspace.o: src/workspace.c src/scan.h src/workspace.h src/process.h src/session.h build/sync.inc
 
 # Embed the helper so a standalone distx binary can run it on both machines.
-build/sync.inc: src/embed.py src/sync.py src/artifacts.py src/transfer.py src/receiver.py src/changes.py src/products.py src/storage.py src/adapters/__init__.py
+build/sync.inc: src/embed.py src/sync.py src/artifacts.py src/transfer.py src/receiver.py src/changes.py src/products.py src/storage.py src/hooks.py build/config.h $(ADAPTER_PY_$(ADAPTERS))
 	@mkdir -p build
-	python3 src/embed.py > $@.tmp
+	python3 src/embed.py $(ADAPTERS) > $@.tmp
 	mv $@.tmp $@
 build/process.o: src/process.c src/process.h
 build/main.o build/scheduler.o build/scan.o: src/hooks.h
 build/compiler.o: src/adapters/compiler.c src/process.h src/session.h
 build/tools.o: src/adapters/tools.c
-$(ADAPTER_OBJECTS): src/hooks.h src/adapters/compiler.h
+$(ADAPTER_OBJECTS_1): build/config.h src/hooks.h src/adapters/compiler.h
 	@mkdir -p build
 	name=$(@F); $(CC) $(CPPFLAGS) $(CFLAGS) -c src/adapters/$${name%.o}.c -o $@
 
@@ -105,11 +112,21 @@ TEST_OBJECTS = .distx-test/main.o .distx-test/1.o .distx-test/2.o .distx-test/3.
 
 .PHONY: test test-sync $(TEST_OBJECTS) clean
 test-sync: distx
-	sh tests/hosts.sh
-	sh tests/sync.sh
+	sh tests/generic.sh $(ADAPTERS)
 	sh tests/storage.sh
-	sh tests/workspace.sh
-	sh tests/workspace.sh --connected
+	@if test "$(ADAPTERS)" = 1; then \
+		set -e; sh tests/hosts.sh; sh tests/sync.sh; \
+		sh tests/workspace.sh; sh tests/workspace.sh --connected; \
+	fi
+
+# Test a separate source tree in which the optional directory never existed.
+.PHONY: test-no-adapters
+test-no-adapters:
+	@set -eu; tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
+		mkdir "$$tmp/src"; cp Makefile "$$tmp"; \
+		cp src/*.c src/*.h src/*.py "$$tmp/src"; cp -R tests "$$tmp"; \
+		cd "$$tmp"; $(MAKE) ADAPTERS=0 BLAKE3_CFLAGS= BLAKE3_LIBS= distx; \
+		sh tests/generic.sh 0
 
 test: $(TEST_OBJECTS) test-sync test-worker
 	$(TEST_CC) $(LDFLAGS) -o .distx-test/check $(TEST_OBJECTS) $(LDLIBS)
@@ -126,7 +143,7 @@ $(TEST_OBJECTS): tests/test.c distx
 
 # Keep saved benchmark inputs and measurements in .distx-test subdirectories.
 clean:
-	$(RM) distx $(OBJECTS) $(ADAPTER_OBJECTS) build/hash.h build/hash.h.tmp build/sync.inc build/sync.inc.tmp build/chunks.so build/distx-worker
+	$(RM) distx $(OBJECTS) $(ADAPTER_OBJECTS_1) build/config.h build/config.h.tmp build/sync.inc build/sync.inc.tmp build/chunks.so build/distx-worker
 	$(RM) test test.o test-arm.o test.bc returned.o
 	$(RM) $(TEST_OBJECTS) .distx-test/check
 	$(RM) .distx-test/bench-*.o .distx-test/bench-*.c .distx-test/benchmark

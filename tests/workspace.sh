@@ -209,38 +209,9 @@ if grep -q 'Sync:' "$tmp/log"; then exit 1; fi
 	if remote --include src2 true; then exit 1; fi
 )
 
-# Generic requests ignore language conventions on both sides of the wire.
 (
-	mkdir -p "$tmp/neutral/build" "$tmp/neutral/target"
-	cd "$tmp/neutral"
-	git init -q
-	printf 'ignored\n' > .gitignore
-	touch ignored .env
-	printf one > build/blob.class
-	printf two > target/data.rlib
-	cat > generate <<'EOF'
-#!/bin/sh
-set -eu
-test ! -e ignored && test ! -e .env
-mkdir -p node_modules
-cat build/blob.class target/data.rlib > node_modules/result.pyc
-chmod +x node_modules/result.pyc
-echo intermediate > artifact.jar
-EOF
-	chmod +x generate
-	"$distx" sync --dry-run --generic . > "$tmp/paths"
-	grep -q '  build/blob.class$' "$tmp/paths"
-	grep -q '  target/data.rlib$' "$tmp/paths"
-	if grep -E '  (ignored|\.env)$' "$tmp/paths"; then exit 1; fi
-	build_remote --generic ./generate
-	test -x node_modules/result.pyc
-	test "$(cat node_modules/result.pyc)" = onetwo
-	test ! -e artifact.jar
-	build_remote --generic ./generate
-	grep -q '0 sent,' "$tmp/log"
-	grep -q 'download skipped' "$tmp/log"
-	build_remote --generic --output artifact.jar ./generate
-	test "$(cat artifact.jar)" = intermediate
+	mkdir "$tmp/history"
+	cd "$tmp/history"
 	# A name-only suggestion from the previous request must not leak into
 	# generic output discovery on the same persistent connection.
 	build_remote sh -c 'test -e old.jar || echo hint > old.jar'

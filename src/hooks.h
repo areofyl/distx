@@ -2,6 +2,7 @@
 #define DISTX_HOOKS_H
 
 #include <stdbool.h>
+#include "../build/config.h"
 
 /* An empty plan runs the original command on the selected host. */
 struct command_plan {
@@ -17,6 +18,10 @@ struct tool_hooks {
 	const char *help;
 };
 
+#if DISTX_ADAPTERS
 extern const struct tool_hooks tools;
+#else
+static const struct tool_hooks tools = {0};
+#endif
 
 #endif

@@ -2,6 +2,10 @@
 #define DISTX_WORKSPACE_H
 
 #include "scan.h"
+#include "../build/config.h"
+
+/* Only reuse a local helper that has the same adapter configuration. */
+#define WORKSPACE_REQUEST (DISTX_ADAPTERS ? 'T' : 'U')
 
 /* Keep these bits in sync with workspace() in sync.py. */
 enum workspace_flags {
