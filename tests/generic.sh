@@ -11,6 +11,9 @@ cat > "$tmp/bin/ssh" <<'SH'
 set -eu
 if [ "$1" = -T ]; then shift; fi
 test "$1" = -- && test "$2" = example || exit 1
+if test -f "$WORKER/replacement"; then
+	mv "$WORKER/replacement" input
+fi
 export HOME="$WORKER"
 cd "$HOME"
 case "$3" in
@@ -59,6 +62,20 @@ grep -q '  target/input.rlib$' "$tmp/preview"
 test -x node_modules/result.pyc
 test "$(cat node_modules/result.pyc)" = firstsecond
 test ! -e report.jar
+
+# A generator may replace a file with the same size and timestamp after scanning.
+(
+	mkdir "$tmp/replaced"
+	cd "$tmp/replaced"
+	printf old > input
+	printf new > "$WORKER/replacement"
+	touch -r input "$WORKER/replacement"
+	if "$distx" run "$@" --sync --host example cat input </dev/null 2>"$tmp/log"; then exit 1; fi
+	grep -q 'changed during scan: input' "$tmp/log"
+	printf old > input
+	"$distx" run "$@" --sync --host example cat input </dev/null >"$tmp/result"
+	cmp input "$tmp/result"
+)
 
 "$distx" connect example >/dev/null
 trap '"$distx" disconnect example >/dev/null; rm -rf "$tmp"' EXIT

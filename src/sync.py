@@ -1,5 +1,5 @@
 """Drive workspace sync over one-shot SSH or a persistent connection."""
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 import hashlib
 import json
 import os
@@ -9,28 +9,24 @@ from pathlib import Path
 import socket
 import subprocess
 import sys
-import stat
 import threading
 from time import perf_counter
 import zlib
 
 from . import storage
-from .artifacts import ArtifactCache, InstalledOutputs, local_artifacts, output_path, receive_outputs, report_time
+from .artifacts import artifact_stamp, ArtifactCache, InstalledOutputs, local_artifacts, output_path, receive_outputs, report_time
 from .changes import local_build
 from .hooks import adapters
-from .transfer import BLOCK, SIZE, compression_mode, read_exact, send_blocks
+from .transfer import BLOCK, SIZE, compression_mode, fingerprint, read_exact, send_blocks
 
-def file_digest(name, size, mtime):
+@contextmanager
+def scanned_file(name, identity):
 	with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as f:
-		st = os.fstat(f.fileno())
-		if not stat.S_ISREG(st.st_mode) or st.st_size != size or st.st_mtime_ns != mtime:
+		if artifact_stamp(os.fstat(f.fileno())) != identity:
 			sys.exit('distx: changed during scan: ' + name)
-		digest = hashlib.sha256()
-		for block in iter(lambda: f.read(131072), b''):
-			digest.update(block)
-		if os.fstat(f.fileno()).st_ctime_ns != st.st_ctime_ns:
-			sys.exit('distx: changed during hashing: ' + name)
-		return digest.hexdigest()
+		yield f
+		if artifact_stamp(os.fstat(f.fileno())) != identity or artifact_stamp(os.lstat(name)) != identity:
+			sys.exit('distx: changed during transfer: ' + name)
 
 def workspace_key():
 	return hashlib.sha256(os.fsencode(socket.gethostname() + '\0' + os.getcwd())).hexdigest()
@@ -38,27 +34,16 @@ def workspace_key():
 def read_manifest(fd):
 	with os.fdopen(fd, 'rb') as stream:
 		files = json.loads(os.fsdecode(stream.read()))
-	# Strip local-only timestamps before comparing or sending the manifest.
-	times, inputs = {}, set()
+	identities, inputs = {}, set()
 	for name, info in files.items():
-		seconds, nanos, selected = info.pop()
-		times[name] = (seconds, nanos)
+		dev, ino, mode, sec, ns, csec, cns, selected = info.pop()
+		identities[name] = (dev, ino, mode, info[2], sec * 10**9 + ns, csec * 10**9 + cns)
 		if not info[0]:
-			info[0] = file_digest(name, info[2], seconds * 10**9 + nanos)
+			with scanned_file(name, identities[name]) as f:
+				info[0] = fingerprint(f)
 		if selected:
 			inputs.add(name)
-	return files, times, inputs
-
-def send_file(stream, name, size, mtime, compress):
-	with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW), 'rb') as f:
-		before = os.fstat(f.fileno())
-		seconds, nanos = mtime
-		if before.st_size != size or before.st_mtime_ns != seconds * 10**9 + nanos:
-			sys.exit('distx: changed during scan: ' + name)
-		sent = send_blocks(f, stream, size, compress)
-		if os.fstat(f.fileno()).st_ctime_ns != before.st_ctime_ns:
-			sys.exit('distx: changed during transfer: ' + name)
-	return sent
+	return files, identities, inputs
 
 def forward_input(fd):
 	try:
@@ -83,7 +68,7 @@ def workspace(manifest, host, flags, output, command, receiver, worker=None, cli
 	generic = adapters is None or bool(flags & 32)
 	if profile:
 		start = perf_counter()
-	files, times, inputs = read_manifest(manifest)
+	files, identities, inputs = read_manifest(manifest)
 	if output:
 		output = str(output_path(output))
 		files.pop(output, None)
@@ -158,7 +143,8 @@ def workspace(manifest, host, flags, output, command, receiver, worker=None, cli
 			proc.stdin.write(json.dumps(known).encode() + b'\n')
 		sent = 0
 		for name in needed:
-			sent += send_file(proc.stdin, name, files[name][2], times[name], compress)
+			with scanned_file(name, identities[name]) as f:
+				sent += send_blocks(f, proc.stdin, files[name][2], compress)
 		if needed or inline is None:
 			proc.stdin.write(b'!')
 		if worker is not None and inline is None:

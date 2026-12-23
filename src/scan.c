@@ -159,6 +159,13 @@ static int hash_file(const char *path, const char *relative, FILE *manifest, boo
 		n = fread(buffer, 1, sizeof(buffer), file);
 	}
 #endif
+	struct stat after;
+	if (fstat(fd, &after) || after.st_ctim.tv_sec != st.st_ctim.tv_sec ||
+			after.st_ctim.tv_nsec != st.st_ctim.tv_nsec || after.st_size != st.st_size) {
+		fprintf(stderr, "distx: changed during scan: %s\n", path);
+		fclose(file);
+		return 1;
+	}
 	if (ferror(file)) {
 		perror(path);
 		fclose(file);
@@ -182,9 +189,12 @@ static int hash_file(const char *path, const char *relative, FILE *manifest, boo
 		fputc(',', manifest);
 	*first = false;
 	write_name(manifest, relative);
-	/* Keep timestamps separate from the three fields sent to the worker. */
-	if (fprintf(manifest, ":[\"%s\",%d,%jd,[%jd,%ld,%d]]", hash, executable, (intmax_t)st.st_size,
-		(intmax_t)st.st_mtim.tv_sec, st.st_mtim.tv_nsec, input) < 0 || ferror(manifest)) {
+	/* The local identity pins the scanned version until upload, even across a queue. */
+	if (fprintf(manifest, ":[\"%s\",%d,%jd,[%ju,%ju,%ju,%jd,%ld,%jd,%ld,%d]]",
+		hash, executable, (intmax_t)st.st_size, (uintmax_t)st.st_dev,
+		(uintmax_t)st.st_ino, (uintmax_t)st.st_mode, (intmax_t)st.st_mtim.tv_sec,
+		st.st_mtim.tv_nsec, (intmax_t)st.st_ctim.tv_sec, st.st_ctim.tv_nsec, input) < 0 ||
+			ferror(manifest)) {
 		perror("workspace manifest");
 		return 1;
 	}
