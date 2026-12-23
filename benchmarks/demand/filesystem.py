@@ -19,7 +19,7 @@ def run(args):
 	fetched = set()
 	sent = 0
 	with subprocess.Popen(command, cwd=HERE / 'worker', stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
-		manifest = send(proc.stdin, json.dumps([entries, args.path, args.metadata_only]).encode())
+		manifest = send(proc.stdin, json.dumps([entries, args.path, args.metadata_only, args.mount]).encode())
 		proc.stdin.flush()
 		for line in proc.stdout:
 			kind, data = json.loads(line)
@@ -42,13 +42,14 @@ def run(args):
 		with open(args.path, 'rb') as stream:
 			if hashlib.sha256(stream.read()).hexdigest() != result['sha256']:
 				raise ValueError('incorrect file contents')
-	result.update(eligible=len(paths), manifest_bytes=manifest, fetched=len(fetched),
+	result.update(mounted=args.mount, eligible=len(paths), manifest_bytes=manifest, fetched=len(fetched),
 		fetched_bytes=sent, total_s=round(monotonic()-start, 4))
 	print(json.dumps(result))
 
 if __name__ == '__main__':
 	parser = argparse.ArgumentParser(description=__doc__)
 	parser.add_argument('--host', required=True)
+	parser.add_argument('--mount', action='store_true', help='use a temporary kernel mount on the worker')
 	parser.add_argument('--metadata-only', action='store_true')
 	parser.add_argument('path', help='eligible project-relative file to probe')
 	try:
