@@ -70,6 +70,22 @@ touch omitted
 	for flags in '--tracked' '--exclude extra' '--include sub'; do
 		if "$distx" sync --dry-run --inputs-from "$list" $flags . 2>"$tmp/log"; then exit 1; fi
 	done
+	if test "$(uname -s)" = Linux; then
+		printf stdin | "$distx" record-inputs "$tmp/reads" sh -ec \
+			'cat ignored .env "sub/a file" "sub/a file" > generated; cat generated -' > "$tmp/read"
+		test "$(cat "$tmp/read")" = rightrightstdin
+		test "$(cat "$tmp/reads")" = 'sub/a file'
+		"$distx" run --inputs-from "$tmp/reads" --host example sh -ec \
+			'test ! -e extra; test ! -e generated; test -f "sub/a file"' </dev/null
+		if "$distx" record-inputs "$tmp/reads" touch clobber; then exit 1; fi
+		test ! -e clobber
+		if "$distx" record-inputs "$tmp/failed" sh -c 'cat extra; exit 42'; then
+			exit 1
+		else
+			test "$?" -eq 42
+		fi
+		test ! -e "$tmp/failed"
+	fi
 )
 if [ "$1" = 0 ]; then
 	"$distx" --help | grep -q 'Generic-only build'

@@ -48,6 +48,9 @@ int main(int argc, char *argv[]) {
 			"       distx exec <host> <command> [args...]\n"
 			"       distx ping <host> [-c count]\n"
 			"       distx sync --dry-run " MODE_OPTIONS " [--verbose] [filters] <directory>\n"
+#ifdef __linux__
+			"       distx record-inputs <new-list> <local-command> [args...]\n"
+#endif
 			"       distx workspace list <host>\n"
 			"       distx workspace remove <host> <id> [--apply]\n"
 			"       distx workspace prune <host> --max-mib <size> [--apply]\n"
@@ -58,6 +61,10 @@ int main(int argc, char *argv[]) {
 			"  build      Run any command and return likely build products from the worker\n"
 			"             Generic builds use execute bits. Use --output for other files. Requires Python 3.\n"
 			"             Remote builds sync the project first.\n"
+#ifdef __linux__
+			"  record-inputs  Record files opened in this tree during a clean local build (Linux).\n"
+			"                 Review before --inputs-from. Includes other readers and misses stat-only checks.\n"
+#endif
 			"  connect    Reuse SSH workers for workspace builds, exec and ping\n"
 			"  disconnect Close the session after the current command\n"
 			"  exec       Execute directly on one host without syncing or interpreting the command\n"
@@ -119,6 +126,10 @@ int main(int argc, char *argv[]) {
 	if (argc >= 4 && !strcmp(argv[1], "workspace"))
 		return manage_workspaces(&argv[2]);
 
+#ifdef __linux__
+	if (argc >= 4 && !strcmp(argv[1], "record-inputs"))
+		return record_inputs(&argv[2]);
+#endif
 	if (argc == 2 && strcmp(argv[1], "worker") == 0)
 		return run_worker();
 

@@ -86,7 +86,12 @@ build/protocol.o: src/protocol.c
 build/worker.o: src/worker.c
 build/main.o: src/main.c src/process.h src/protocol.h src/scheduler.h src/session.h src/workspace.h
 build/main.o build/session.o build/scheduler.o build/scan.o: src/scan.h
-build/workspace.o: src/workspace.c src/scan.h src/workspace.h src/process.h src/session.h build/sync.inc
+build/workspace.o: src/workspace.c src/scan.h src/workspace.h src/process.h src/session.h build/sync.inc build/record.inc
+
+build/record.inc: src/record.py
+	@mkdir -p build
+	python3 -c 'import json, sys; print(json.dumps(sys.stdin.read()))' < $< > $@.tmp
+	mv $@.tmp $@
 
 # Embed the helper so a standalone distx binary can run it on both machines.
 WORKER_PY = src/cas.py src/tree.py src/command.py src/outputs.py src/receiver.py
@@ -148,6 +153,7 @@ $(TEST_OBJECTS): tests/test.c distx
 
 # Keep saved benchmark inputs and measurements in .distx-test subdirectories.
 clean:
+	$(RM) build/record.inc build/record.inc.tmp
 	$(RM) distx $(OBJECTS) $(ADAPTER_OBJECTS_1) build/config.h build/config.h.tmp build/sync.inc build/sync.inc.tmp build/chunks.so build/distx-worker
 	$(RM) test test.o test-arm.o test.bc returned.o
 	$(RM) $(TEST_OBJECTS) .distx-test/check

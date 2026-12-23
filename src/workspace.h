@@ -11,5 +11,8 @@ _Noreturn void exec_workspace_worker(char *host);
 int run_workspace(char *host, char *args[], struct selection *files);
 int manage_workspaces(char *args[]);
 int preview_workspace(const char *directory, struct selection *files);
+#ifdef __linux__
+int record_inputs(char *args[]);
+#endif
 
 #endif
