@@ -5,9 +5,11 @@ import hashlib
 import json
 import os
 import stat
+import struct
 import sys
 
 from .storage import private_dir
+from .transfer import native_library
 
 Manifest = namedtuple('Manifest', 'identity files records')
 
@@ -19,6 +21,35 @@ def stamp(path, dir_fd=None):
 	if not stat.S_ISREG(st.st_mode):
 		return None
 	return [st.st_ino, st.st_size, st.st_ctime_ns, st.st_mtime_ns, st.st_mode]
+
+def load_validator():
+	check = getattr(native_library(), 'distx_validate_v1', None)
+	if check is None:
+		return None
+	import ctypes
+	check.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_size_t, ctypes.c_char_p, ctypes.c_size_t)
+	check.restype = ctypes.c_int
+	return check
+
+validate_batch = load_validator()
+pack_stamp = struct.Struct('=QQqqQ').pack
+MAX_BATCH = 256
+
+def check_batch(fd, batch, needed):
+	# Amortize the Python/C boundary over files sharing a directory descriptor.
+	if len(batch) >= 16:
+		names = os.fsencode('\0'.join(leaf for _, leaf, _ in batch)) + b'\0'
+		try:
+			records = b''.join(pack_stamp(*info) for _, _, info in batch)
+		except (struct.error, TypeError):
+			# Some filesystems support timestamps outside the packed range.
+			pass
+		else:
+			if validate_batch(fd, names, len(names), records, len(records)):
+				return
+	for name, leaf, expected in batch:
+		if stamp(leaf, fd) != expected:
+			needed.append(name)
 
 class Workspace:
 	def __init__(self, project):
@@ -62,6 +93,7 @@ class Workspace:
 
 	def validate(self, files, old):
 		needed = []
+		batch = []
 		# The client walks directories in order. Pin just the current parent for
 		# this validation pass, then close it before any uploads or commands.
 		parent = None
@@ -69,11 +101,19 @@ class Workspace:
 			for name, info in files.items():
 				record = old.get(name)
 				if not record or info != record[0]:
+					# Keep the upload order identical to the manifest traversal.
+					if batch:
+						check_batch(fd, batch, needed)
+						batch.clear()
 					needed.append(name)
 					continue
 				folder, _, leaf = name.rpartition('/')
-				if name.startswith('/') or leaf in ('', '.', '..'):
+				if name.startswith('/') or leaf in ('', '.', '..') or '\0' in name:
 					sys.exit("distx: invalid workspace path")
+				# Limit temporary storage and retries when one entry changes.
+				if batch and (folder != parent or len(batch) == MAX_BATCH):
+					check_batch(fd, batch, needed)
+					batch.clear()
 				if folder != parent:
 					directory.close()
 					parent = None
@@ -87,8 +127,12 @@ class Workspace:
 						continue
 					directory.callback(os.close, fd)
 					parent = folder
-				if stamp(leaf, fd) != record[1]:
+				if validate_batch is not None:
+					batch.append((name, leaf, record[1]))
+				elif stamp(leaf, fd) != record[1]:
 					needed.append(name)
+			if batch:
+				check_batch(fd, batch, needed)
 		removed = old.keys() - files.keys()
 		# Check all removals before changing the tree or acknowledging the manifest.
 		for name in removed:

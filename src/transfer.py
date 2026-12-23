@@ -112,18 +112,24 @@ def python_patch_difference(data, base, decode=False):
 	mask = (1 << (8 * len(data))) - 1
 	return (value & mask).to_bytes(len(data), 'little')
 
-def load_native():
+def native_library():
 	# Never search the project or the current directory for native code.
 	path = os.path.expanduser('~/.local/lib/distx/chunks.so')
 	if not os.path.isabs(path) or not os.path.isfile(path):
-		return python_chunk_end, python_patch_difference
+		return None
 	try:
 		import ctypes
-		library = ctypes.CDLL(path)
-		scan = library.distx_chunk_end_v1
-	except (ImportError, OSError, AttributeError):
+		return ctypes.CDLL(path)
+	except (ImportError, OSError):
+		return None
+
+def load_native():
+	library = native_library()
+	scan = getattr(library, 'distx_chunk_end_v1', None)
+	if scan is None:
 		return python_chunk_end, python_patch_difference
 
+	import ctypes
 	scan.argtypes = (ctypes.c_char_p, ctypes.c_size_t, ctypes.c_size_t)
 	scan.restype = ctypes.c_size_t
 	def native_chunk_end(data, limit):

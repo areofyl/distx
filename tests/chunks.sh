@@ -8,23 +8,76 @@ mkdir -p "$HOME/.local/lib/distx"
 
 python3 -B - <<'PY'
 from io import BytesIO
+import os
 from pathlib import Path
 from random import Random
 from shutil import copyfile
-from tempfile import TemporaryFile
+from tempfile import TemporaryDirectory, TemporaryFile
 from unittest.mock import patch
 
-from src import transfer
+from src import transfer, tree
 
 assert transfer.chunk_end is transfer.python_chunk_end
 assert transfer.patch_difference is transfer.python_patch_difference
+assert tree.validate_batch is None
 library = Path.home() / '.local/lib/distx/chunks.so'
 library.write_bytes(b'invalid')
 assert transfer.load_native() == (transfer.python_chunk_end, transfer.python_patch_difference)
+assert tree.load_validator() is None
 copyfile('build/chunks.so', library)
 native, difference = transfer.load_native()
 assert native is not transfer.python_chunk_end
 assert difference is not transfer.python_patch_difference
+validator = tree.load_validator()
+assert validator is not None
+
+# The same manifest must request the same repairs with either validator.
+with TemporaryDirectory() as folder:
+	workspace = tree.Workspace(Path(folder))
+	files, old = {}, {}
+	for parent in ('one', 'two'):
+		(workspace.root / parent).mkdir()
+		for i in range(tree.MAX_BATCH + 17):
+			name = f'{parent}/file {i}'
+			path = workspace.root / name
+			path.write_bytes(b'example')
+			files[name] = ['digest', False, 7]
+			old[name] = [files[name], tree.stamp(path)]
+	with patch.object(tree, 'validate_batch', validator), patch.object(tree, 'stamp',
+			side_effect=AssertionError('unexpected fallback')):
+		assert workspace.validate(files, old) == ([], set())
+
+	# Each stamp field matters independently, even for same-size edits.
+	fd = os.open(workspace.root / 'one', os.O_RDONLY | os.O_DIRECTORY)
+	try:
+		name = b'file 0\0'
+		expected = old['one/file 0'][1]
+		record = tree.pack_stamp(*expected)
+		assert validator(fd, name, len(name), record, len(record))
+		assert not validator(fd, name, len(name) - 1, record, len(record))
+		assert not validator(fd, name, len(name), record, len(record) - 1)
+		for i in range(len(expected)):
+			changed = expected.copy()
+			changed[i] += 1
+			record = tree.pack_stamp(*changed)
+			assert not validator(fd, name, len(name), record, len(record))
+	finally:
+		os.close(fd)
+
+	edited = workspace.root / 'one/file 0'
+	edited.write_bytes(b'changed')
+	os.utime(edited, (1000000, 1000000))
+	(workspace.root / 'one/file 1').chmod(0o700)
+	files['one/file 17'] = ['new digest', False, 7]
+	link = workspace.root / 'two/file 2'
+	link.unlink()
+	link.symlink_to('file 3')
+	last = f'two/file {tree.MAX_BATCH + 16}'
+	(workspace.root / last).unlink()
+	expected = ['one/file 0', 'one/file 1', 'one/file 17', 'two/file 2', last]
+	for check in (None, validator):
+		with patch.object(tree, 'validate_batch', check):
+			assert workspace.validate(files, old) == (expected, set())
 
 rng = Random(42)
 for power in range(10, 21):

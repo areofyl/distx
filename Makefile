@@ -50,9 +50,9 @@ $(OBJECTS):
 	name=$(@F); $(CC) $(CPPFLAGS) $(BLAKE3_CFLAGS) $(CFLAGS) -c src/$${name%.o}.c -o $@
 
 # Optional on either end of the artifact transfer. Build for that machine.
-build/chunks.so: src/chunks.c
+build/chunks.so: src/chunks.c src/validate.c
 	@mkdir -p build
-	$(CC) $(CPPFLAGS) -O3 $(CFLAGS) -fPIC -shared $(LDFLAGS) -o $@ src/chunks.c -lz $(LDLIBS)
+	$(CC) $(CPPFLAGS) -O3 $(CFLAGS) -fPIC -shared $(LDFLAGS) -o $@ src/chunks.c src/validate.c -lz $(LDLIBS)
 
 # The Python helper looks for the optional library in the user's home.
 CHUNK_DIR = $(HOME)/.local/lib/distx
