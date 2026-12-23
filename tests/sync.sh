@@ -107,7 +107,7 @@ from unittest.mock import patch
 import zlib
 
 from benchmarks.benchmark_delta import replay
-from src import artifacts, receiver, transfer
+from src import artifacts, outputs, transfer
 
 # Invalid references or a mismatched digest must discard the entire staged batch.
 here = Path.cwd()
@@ -140,9 +140,9 @@ def coarse_sleep(delay):
 	assert 0 < delay <= 0.020
 	clock += 0.020
 
-with patch.object(receiver, 'perf_counter', lambda: clock), patch.object(receiver, 'sleep', coarse_sleep):
+with patch.object(outputs, 'perf_counter', lambda: clock), patch.object(outputs, 'sleep', coarse_sleep):
 	stream = BytesIO()
-	writer = receiver.PacedWriter(stream, 192)
+	writer = outputs.PacedWriter(stream, 192)
 	block = Random(3).randbytes(96 * 1024)
 	writer.write(block)
 	writer.write(block)

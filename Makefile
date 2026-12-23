@@ -89,7 +89,9 @@ build/main.o build/session.o build/scheduler.o build/scan.o: src/scan.h
 build/workspace.o: src/workspace.c src/scan.h src/workspace.h src/process.h src/session.h build/sync.inc
 
 # Embed the helper so a standalone distx binary can run it on both machines.
-build/sync.inc: src/embed.py src/sync.py src/artifacts.py src/transfer.py src/cas.py src/receiver.py src/changes.py src/products.py src/storage.py src/hooks.py build/config.h $(ADAPTER_PY_$(ADAPTERS))
+WORKER_PY = src/cas.py src/tree.py src/command.py src/outputs.py src/receiver.py
+build/sync.inc: src/embed.py src/sync.py src/artifacts.py src/transfer.py src/changes.py \
+	src/products.py src/storage.py src/hooks.py $(WORKER_PY) build/config.h $(ADAPTER_PY_$(ADAPTERS))
 	@mkdir -p build
 	python3 src/embed.py $(ADAPTERS) > $@.tmp
 	mv $@.tmp $@
