@@ -19,10 +19,9 @@ static int compile_remote(char *host, char *args[], int count, const struct comm
 
 /* Decide before scheduling so a link never consumes a worker's turn. */
 bool plan_compilation(char *args[], int count, struct command_plan *plan) {
-	const char *compiler = strrchr(args[0], '/');
-	compiler = compiler ? compiler + 1 : args[0];
-	if (strcmp(compiler, "cc") && strcmp(compiler, "gcc") && strcmp(compiler, "clang"))
-		return true;
+	enum compiler_kind kind = compiler_kind(args[0]);
+	if (kind != C_COMPILER)
+		return kind == NOT_COMPILER;
 
 	bool compile_only = false;
 	bool from_stdin = false;
@@ -45,7 +44,10 @@ bool plan_compilation(char *args[], int count, struct command_plan *plan) {
 		} else if (!strcmp(arg, "-I") || !strcmp(arg, "-D") || !strcmp(arg, "-U")) {
 			if (!args[++i])
 				return false;
-		} else if (!strcmp(arg, "-E") || !strcmp(arg, "-S") || !strncmp(arg, "-M", 2) ||
+		} else if (arg[0] == '@' || !strcmp(arg, "--") || !strcmp(arg, "-E") ||
+			!strcmp(arg, "-S") || !strncmp(arg, "-M", 2) || !strncmp(arg, "-Wp,", 4) ||
+			!strncmp(arg, "-save-temps", 11) || !strcmp(arg, "-gsplit-dwarf") ||
+			!strcmp(arg, "--coverage") || !strcmp(arg, "-ftest-coverage") ||
 			!strcmp(arg, "-fsyntax-only") || !strncmp(arg, "-o", 2)) {
 			return false;
 		} else if (arg[0] != '-') {

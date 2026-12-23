@@ -12,7 +12,7 @@ OBJECTS = build/main.o build/process.o build/scheduler.o \
 # Override with ADAPTERS=0 to build only the generic command and workspace paths.
 HAVE_ADAPTERS != if test -d src/adapters; then echo 1; else echo 0; fi
 ADAPTERS ?= $(HAVE_ADAPTERS)
-ADAPTER_OBJECTS_1 = build/compiler.o build/tools.o
+ADAPTER_OBJECTS_1 = build/compiler.o build/wrapper.o build/tools.o
 ADAPTER_PY_1 = src/adapters/__init__.py
 ADAPTER_OBJECTS = $(ADAPTER_OBJECTS_$(ADAPTERS))
 
@@ -98,6 +98,7 @@ build/sync.inc: src/embed.py src/sync.py src/artifacts.py src/transfer.py src/ch
 build/process.o: src/process.c src/process.h
 build/main.o build/scheduler.o build/scan.o: src/hooks.h
 build/compiler.o: src/adapters/compiler.c src/process.h src/session.h
+build/wrapper.o: src/adapters/wrapper.c src/scheduler.h src/scan.h
 build/tools.o: src/adapters/tools.c
 $(ADAPTER_OBJECTS_1): build/config.h src/hooks.h src/adapters/compiler.h
 	@mkdir -p build
@@ -119,7 +120,7 @@ test-sync: distx
 	sh tests/generic.sh $(ADAPTERS)
 	sh tests/storage.sh
 	@if test "$(ADAPTERS)" = 1; then \
-		set -e; sh tests/hosts.sh; sh tests/sync.sh; \
+		set -e; sh tests/hosts.sh; sh tests/compiler.sh; sh tests/sync.sh; \
 		sh tests/workspace.sh; sh tests/workspace.sh --connected; \
 	fi
 

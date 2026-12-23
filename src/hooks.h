@@ -13,6 +13,8 @@ struct command_plan {
 };
 
 struct tool_hooks {
+	/* Return -1 when the invocation belongs to the regular CLI. */
+	int (*wrap)(int count, char *args[]);
 	struct command_plan (*plan)(char *args[], int count);
 	bool (*generated)(const char *name, bool directory);
 	int (*compiled)(int fd);

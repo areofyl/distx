@@ -35,6 +35,12 @@ static int usage(const char *program) {
 }
 
 int main(int argc, char *argv[]) {
+	if (tools.wrap && argc) {
+		int status = tools.wrap(argc, argv);
+		if (status >= 0)
+			return status;
+	}
+
 	if (argc == 2 && strcmp(argv[1], "--help") == 0) {
 		puts("Usage: distx run [filters] " MODE_OPTIONS " [--verbose] [--profile] [--sync|--no-sync] [--output <path> ...|--reuse-output <path>] [--host <host>] <command> [args...]\n"
 			"       distx build [filters] " MODE_OPTIONS " [--verbose] [--profile] [--report-only|--output <path> ...] [--host <host>] <command> [args...]\n"

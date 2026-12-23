@@ -46,6 +46,7 @@ static int compiled(int fd) {
 }
 
 const struct tool_hooks tools = {
+	.wrap = wrap_compiler,
 	.generated = generated,
 	.compiled = compiled,
 	.plan = plan_command,
@@ -55,6 +56,11 @@ const struct tool_hooks tools = {
 		"  Use sync --dry-run --adapters . to preview tool-specific exclusions.\n"
 		"  For cargo build/check, map SSH hosts to remote executables in ~/.distx/cargo.json\n"
 		"  e.g. {\"builder\":\"/opt/cross/bin/cargo\"}. Explicit Cargo paths take priority.\n"
+		"\nCompiler wrapper (optional):\n"
+		"  distx compiler <compiler> [args...]  Preprocess locally and distribute C object builds\n"
+		"  Or symlink distx as cc, gcc, clang or a target-prefixed/versioned driver in PATH.\n"
+		"  Keep the real compiler on PATH. Links, probes, dependency files and C++ run locally.\n"
+		"  DISTX_REMOTE_CC overrides the worker compiler (default: requested driver name).\n"
 		"\nRemote C compilation with --adapters:\n"
 		"  cc -c file.c -o file.o  Send one source and save the object locally\n"
 		"  make -j12 CC=\"distx run --adapters cc\"  Distribute C compilations and link locally\n"
