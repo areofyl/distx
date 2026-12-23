@@ -134,7 +134,7 @@ if [ "${1:-}" = --connected ]; then
 	grep -q 'Reused workspace manifest' "$tmp/log"
 fi
 test "$(cat "$tmp/result")" = other
-grep -q '1 sent, 2 unchanged' "$tmp/log"
+grep -q '0 sent, 2 unchanged, 0 removed, 1 reused by content' "$tmp/log"
 
 # The local manifest must preserve JSON metacharacters, controls, UTF-8
 # and names containing bytes outside UTF-8.
@@ -153,17 +153,17 @@ printf two > nested/src/b
 remote --sync sh -c 'printf bad > nested/src/b'
 remote --sync cat nested/src/a nested/src/b > "$tmp/result"
 test "$(cat "$tmp/result")" = onetwo
-grep -q '1 sent, 4 unchanged' "$tmp/log"
+grep -q '0 sent, 4 unchanged, 0 removed, 1 reused by content' "$tmp/log"
 remote --sync sh -c 'mv nested/src nested/old'
 remote --sync cat nested/src/a nested/src/b > "$tmp/result"
 test "$(cat "$tmp/result")" = onetwo
-grep -q '2 sent, 3 unchanged' "$tmp/log"
+grep -q '0 sent, 3 unchanged, 0 removed, 2 reused by content' "$tmp/log"
 rm -r nested
 remote --sync sh -c 'test ! -e nested/src'
 
 mv 'data file' renamed
 remote --sync sh -c 'test ! -e "data file" && test -e output && test -e renamed'
-grep -q '1 sent, 2 unchanged, 1 removed' "$tmp/log"
+grep -q '0 sent, 2 unchanged, 1 removed, 1 reused by content' "$tmp/log"
 if [ "${1:-}" = --connected ]; then
 	grep -q 'Manifest delta: 1 updated, 1 removed' "$tmp/log"
 fi
@@ -462,10 +462,13 @@ fi
 cmp payload build/packed
 grep -Eq 'Uploaded [0-9]{1,4} bytes for 131076 bytes' "$tmp/log"
 grep -Eq 'Retrieved build/packed \([0-9]{1,4} bytes transferred' "$tmp/log"
+# BLAKE3 clients include a portable SHA-256 checksum for the worker.
+upload=65540
+if "$distx" --help | grep -q BLAKE3; then upload=65572; fi
 dd if=/dev/urandom of=payload bs=65536 count=1 2>/dev/null
 remote --output build/raw cp payload build/raw
 cmp payload build/raw
-grep -q 'Uploaded 65540 bytes for 65536 bytes' "$tmp/log"
+grep -q "Uploaded $upload bytes for 65536 bytes" "$tmp/log"
 dd if=/dev/zero of=payload bs=65536 count=1 2>/dev/null
 if DISTX_DOWNLOAD_KIB=-1 remote --output build/plain cp payload build/plain; then
 	exit 1
@@ -474,7 +477,7 @@ grep -q 'DISTX_DOWNLOAD_KIB must be' "$tmp/log"
 DISTX_DOWNLOAD_KIB=192 DISTX_COMPRESS=0 remote --profile --output build/plain cp payload build/plain
 grep -q 'Artifact download limit: 192 KiB/s' "$tmp/log"
 grep -q 'Full-file compression: off' "$tmp/log"
-grep -q 'Uploaded 65540 bytes for 65536 bytes' "$tmp/log"
+grep -q "Uploaded $upload bytes for 65536 bytes" "$tmp/log"
 cmp payload build/plain
 
 # A moved block, a repeated block and a new tail all use the old file as a basis.

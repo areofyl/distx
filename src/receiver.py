@@ -15,11 +15,12 @@ from time import perf_counter, sleep
 import zlib
 
 from . import storage
+from .cas import Inputs
 from .changes import report, snapshot
 from .products import load_outputs, save_outputs, select_products
 from .hooks import adapters
 from .transfer import BLOCK, CACHE_SLOTS, PATCH_BUDGET, SIZE, fingerprint, read_exact
-from .transfer import compression_mode, receive_blocks, send_blocks, verified_basis
+from .transfer import compression_mode, send_blocks, verified_basis
 
 class PacedWriter:
 	"""Space artifact writes without banking unused bandwidth during a stall."""
@@ -202,23 +203,20 @@ def request(line, stack):
 			candidates = sorted(selected)
 	# Agree on the full-file codec in the existing sync handshake.
 	compress = compression_mode(compress)
-	print(json.dumps([needed, len(removed), candidates, compress]), flush=True)
-	# An inline output map (even an empty one) also promises empty stdin.
-	# With no uploads the worker can start without another client message.
-	inline = local_outputs is not None
-	if not inline:
-		local_outputs = json.loads(source.readline())
-	cache_update = remember_signatures(local_outputs) if persistent else None
+	with tempfile.TemporaryDirectory(dir=project) as directory:
+		staging = Path(directory)
+		inputs = Inputs(project, staging, files, needed)
+		print(json.dumps([inputs.uploads, len(removed), candidates, compress,
+			len(needed) - len(inputs.uploads)]), flush=True)
+		# An inline output map (even an empty one) also promises empty stdin.
+		# With no uploads the worker can start without another client message.
+		inline = local_outputs is not None
+		if not inline:
+			local_outputs = json.loads(source.readline())
+		cache_update = remember_signatures(local_outputs) if persistent else None
 
-	# Receive all changes before touching the previous build tree.
-	with tempfile.TemporaryDirectory(dir=project) as staging:
-		for index, name in enumerate(needed):
-			_, executable, remaining = files[name]
-			with open(Path(staging) / str(index), 'wb') as tmp:
-				receive_blocks(source, tmp, remaining, codec=compress)
-				os.fchmod(tmp.fileno(), 0o700 if executable else 0o600)
-		if (needed or not inline) and source.read(1) != b'!':
-			sys.exit("distx: incomplete workspace transfer")
+		# Receive all changes before touching the previous build tree.
+		inputs.receive(source, compress, inline)
 
 		# Only remove paths owned by the previous manifest. Keep build outputs.
 		for name in removed:
@@ -232,16 +230,18 @@ def request(line, stack):
 					parent.rmdir()
 				except OSError:
 					break
-
 		current = {name: old[name] for name in files if name in old}
-		for index, name in enumerate(needed):
+		for name in needed:
 			path = destination(name, True)
-			os.replace(Path(staging) / str(index), path)
+			staged = inputs.targets[name]
+			os.chmod(staged, 0o700 if files[name][1] else 0o600)
+			os.replace(staged, path)
 			current[name] = [files[name], stamp(path)]
 		if needed or removed:
-			saved = Path(staging) / 'manifest'
+			saved = staging / 'manifest'
 			saved.write_text(json.dumps(current))
 			os.replace(saved, manifest)
+			inputs.trim(old)
 	if persistent:
 		manifest_cache = (key, digest, stamp(manifest), files, current)
 	# Only the immediately preceding successful request can be reused. The

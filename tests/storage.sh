@@ -17,12 +17,30 @@ chmod +x "$tmp/bin/ssh"
 python3 -B - "$tmp" <<'PY'
 import os, sys
 from pathlib import Path
+from io import BytesIO
+from src.cas import Inputs
 from src.storage import usage
+from src.transfer import SIZE
 root = Path(sys.argv[1]) / 'accounting'
 root.mkdir()
 (root / 'one').write_bytes(b'a' * 65536)
 os.link(root / 'one', root / 'two')
 assert usage(root) == (root.stat().st_blocks + (root / 'one').stat().st_blocks) * 512
+# A corrupt upload must never enter the cache, with either scan algorithm.
+for prefix in ('', 'b3-'):
+	stage = root / ('stage' + prefix)
+	stage.mkdir()
+	files = {'input': [prefix + '0' * 64, 0, 4]}
+	request = Inputs(root, stage, files, ['input'])
+	wire = SIZE.pack(4) + b'data' + (bytes(32) if prefix else b'') + b'!'
+	try:
+		request.receive(BytesIO(wire), None, False)
+	except SystemExit as error:
+		assert 'input checksum mismatch' in str(error)
+	else:
+		raise AssertionError('accepted corrupt input')
+	assert not list((root / 'objects').iterdir())
+
 PY
 cd "$tmp/first project"
 echo data > input
@@ -33,6 +51,31 @@ test "${#id}" -eq 64
 base=$WORKER/.distx/workspaces
 test -d "$base/$id/tree"
 grep -q input "$base/$id/manifest.json"
+# Corrupted or substituted objects trigger a fresh upload before execution.
+set -- "$base/$id/objects/"*
+test "$#" -eq 1 && test -f "$1"
+object=$1
+restore() {
+	"$distx" run --verbose --host test-host --sync cat input </dev/null > "$tmp/restored" 2>"$tmp/log"
+	cmp input "$tmp/restored"
+	grep -q '1 sent' "$tmp/log"
+	test ! -L "$object"
+}
+printf X | dd of="$object" bs=1 conv=notrunc 2>/dev/null
+echo damaged > "$base/$id/tree/input"
+restore
+mv "$object" "$tmp/saved"
+ln -s "$tmp/saved" "$object"
+echo damaged > "$base/$id/tree/input"
+restore
+cmp "$tmp/saved" "$object"
+# Repeated edits should not retain every version forever.
+for text in second third fourth; do
+	echo "$text" > input
+	restore
+done
+set -- "$base/$id/objects/"*
+test "$#" -eq 2
 if "$distx" workspace remove test-host ../worker --apply 2>/dev/null; then exit 1; fi
 "$distx" workspace remove test-host "$id" > "$tmp/preview"
 grep -q would-remove "$tmp/preview"

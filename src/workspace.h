@@ -5,7 +5,7 @@
 #include "../build/config.h"
 
 /* Only reuse a local helper that has the same workspace protocol and adapters. */
-#define WORKSPACE_REQUEST (DISTX_ADAPTERS ? 'a' : 'b')
+#define WORKSPACE_REQUEST (DISTX_ADAPTERS ? 'c' : 'd')
 
 /* Keep these bits in sync with workspace() in sync.py. */
 enum workspace_flags {

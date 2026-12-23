@@ -85,6 +85,33 @@ test ! -e report.jar
 	cmp input "$tmp/result"
 )
 
+# One upload per distinct input. A cache hit must still install a fresh,
+# independently writable file with the mode requested by this path.
+content_inputs() (
+	mkdir "$tmp/$1"
+	cd "$tmp/$1"
+	sync_inputs() {
+		"$distx" run --host example --verbose --output result sh -ec "$1" </dev/null 2>"$tmp/log"
+		cmp data result
+		grep -q "$2" "$tmp/log"
+	}
+	printf initial > data
+	cp data script
+	chmod +x script
+	sync_inputs 'test -x script; test ! -x data; echo changed > script; cp data result' \
+		'1 sent, 0 unchanged, 0 removed, 1 reused by content'
+	sync_inputs 'cmp data script; cp script result' '0 sent, 1 unchanged, 0 removed, 1 reused by content'
+	chmod -x script
+	sync_inputs 'test ! -x script; cp script result' '0 sent, 1 unchanged, 0 removed, 1 reused by content'
+	rm script
+	printf altered > data
+	sync_inputs 'cp data result' '1 sent, 0 unchanged, 1 removed'
+	printf initial > data
+	sync_inputs 'cp data result' '0 sent, 0 unchanged, 0 removed, 1 reused by content'
+	if grep -q 'Uploaded' "$tmp/log"; then exit 1; fi
+)
+content_inputs cold
+
 # Explicit batches use the same protocol with and without a persistent worker.
 multiple_outputs() (
 	mkdir "$tmp/$1"
@@ -141,6 +168,7 @@ done
 
 "$distx" connect example >/dev/null
 trap '"$distx" disconnect example >/dev/null; rm -rf "$tmp"' EXIT
+content_inputs warm
 multiple_outputs connected
 grep -q 'persistent workspace worker' "$tmp/log"
 "$distx" build --generic --verbose --exclude omitted --host example cargo build </dev/null 2>"$tmp/log"

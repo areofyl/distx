@@ -31,7 +31,7 @@ def scanned_file(name, identity):
 def workspace_key():
 	return hashlib.sha256(os.fsencode(socket.gethostname() + '\0' + os.getcwd())).hexdigest()
 
-def read_manifest(fd):
+def read_manifest(fd, preview=False):
 	with os.fdopen(fd, 'rb') as stream:
 		outputs, files = json.loads(os.fsdecode(stream.read()))
 	identities, inputs = {}, set()
@@ -41,6 +41,8 @@ def read_manifest(fd):
 		if not info[0]:
 			with scanned_file(name, identities[name]) as f:
 				info[0] = fingerprint(f)
+		elif not preview:
+			info[0] = "b3-" + info[0]
 		if selected:
 			inputs.add(name)
 	return files, identities, inputs, outputs
@@ -137,7 +139,7 @@ def workspace(manifest, host, flags, command, receiver, worker=None, client=None
 			response = json.loads(proc.stdout.readline())
 		if response[0] == 'error':
 			sys.exit(response[1])
-		needed, removed, candidates, selected = response
+		needed, removed, candidates, selected, reused = response
 		if selected != compress and not (compress == 'zstd' and selected == 'zlib'):
 			sys.exit('distx: invalid workspace compression mode')
 		compress = selected
@@ -150,7 +152,8 @@ def workspace(manifest, host, flags, command, receiver, worker=None, client=None
 		sent = 0
 		for name in needed:
 			with scanned_file(name, identities[name]) as f:
-				sent += send_blocks(f, proc.stdin, files[name][2], compress)
+				address, _, size = files[name]
+				sent += send_blocks(f, proc.stdin, size, compress, verify=address.startswith('b3-'))
 		if needed or inline is None:
 			proc.stdin.write(b'!')
 		if worker is not None and inline is None:
@@ -179,8 +182,8 @@ def workspace(manifest, host, flags, command, receiver, worker=None, client=None
 			elif isinstance(update, list):
 				print(f'[distx] Manifest delta: {len(update[1])} updated, {len(update[2])} removed',
 					file=sys.stderr)
-			print(f'[distx] Sync: {len(needed)} sent, {len(files)-len(needed)} unchanged, '
-				f'{removed} removed', file=sys.stderr)
+			print(f'[distx] Sync: {len(needed)} sent, {len(files)-len(needed)-reused} unchanged, '
+				f'{removed} removed, {reused} reused by content', file=sys.stderr)
 			if inline is not None and not needed and not manifest_retry:
 				print('[distx] Sync and build sent in one request', file=sys.stderr)
 			if needed:
@@ -262,7 +265,7 @@ def main(receiver):
 	try:
 		if sys.argv[1] == '--preview':
 			os.chdir(sys.argv[2])
-			files, _, selected, _ = read_manifest(0)
+			files, _, selected, _ = read_manifest(0, preview=True)
 			InstalledOutputs(workspace_key(), files, selected)
 			for name, info in files.items():
 				print(info[0], name, sep='  ')

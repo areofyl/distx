@@ -28,7 +28,7 @@ def main():
 		modules.append('adapters')
 	modules.append('hooks')
 	common = BOOTSTRAP + ''.join(load_source(name) + '\n' for name in modules)
-	receiver = common + load_source('receiver') + '.main()\n'
+	receiver = common + load_source('cas') + '\n' + load_source('receiver') + '.main()\n'
 	client = common + load_source('artifacts') + '\n' + load_source('sync') + f'.main({receiver!r})\n'
 	print(json.dumps(client))
 
