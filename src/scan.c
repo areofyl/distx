@@ -23,6 +23,7 @@
 struct index_paths {
 	struct names git, inputs;
 	struct selection *files;
+	int root;
 };
 
 int select_path(struct selection *files, const char *name, bool exclude) {
@@ -122,10 +123,34 @@ static void skipped(const struct selection *files, const char *name, const char 
 	fprintf(stderr, " (%s)\n", reason);
 }
 
-static int hash_file(const char *path, const char *relative, FILE *manifest, bool *first,
+/* Git filtering separates enumeration from hashing. Reopen each component
+ * under the scanned root without following a directory replaced by a link. */
+static int open_input(int root, char *name) {
+	int parent = root;
+	for (;;) {
+		char *slash = strchr(name, '/');
+		if (slash)
+			*slash = '\0';
+		int fd = openat(parent, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC |
+			(slash ? O_DIRECTORY : O_NONBLOCK));
+		int error = errno;
+		if (parent != root)
+			close(parent);
+		if (slash)
+			*slash = '/';
+		if (!slash || fd < 0) {
+			errno = error;
+			return fd;
+		}
+		parent = fd;
+		name = slash + 1;
+	}
+}
+
+static int hash_file(const char *path, char *relative, FILE *manifest, bool *first,
 		const struct index_paths *index) {
 	bool input = index->inputs.count || index->files->limited || contains(&index->git, relative, false);
-	int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+	int fd = open_input(index->root, relative);
 	if (fd < 0) {
 		perror(path);
 		return 1;
@@ -503,7 +528,11 @@ int scan_workspace(const char *directory, FILE *manifest, struct selection *file
 		return 1;
 	}
 	memcpy(path, directory, length + 1);
-	struct index_paths index = {.files = files};
+	struct index_paths index = {.files = files, .root = open(directory, O_RDONLY | O_DIRECTORY | O_CLOEXEC)};
+	if (index.root < 0) {
+		perror(directory);
+		return 1;
+	}
 	FILE *paths = tmpfile();
 	FILE *ignored = tmpfile();
 	int status = 1;
@@ -535,6 +564,7 @@ int scan_workspace(const char *directory, FILE *manifest, struct selection *file
 		status = 1;
 	}
 done:
+	close(index.root);
 	free_names(&index.git);
 	free_names(&index.inputs);
 	if (ignored)

@@ -9,6 +9,7 @@ import unittest
 from unittest.mock import patch
 
 from src.artifacts import ArtifactCache, InstalledOutputs, artifact_stamp, publish, receive_outputs
+from src.sync import scanned_file
 
 class ManifestCache(unittest.TestCase):
 	def test_large_manifest_delta_and_digest_fallback(self):
@@ -40,6 +41,17 @@ class Publication(unittest.TestCase):
 
 	def records(self):
 		return InstalledOutputs('example', {}, set())
+
+	def test_changed_input_parent(self):
+		Path('src/nested').mkdir(parents=True)
+		path = Path('src/nested/unit')
+		path.write_bytes(b'input')
+		stamp = artifact_stamp(path.stat())
+		Path('src').rename('moved')
+		Path('src').symlink_to('moved')
+		with self.assertRaises(OSError):
+			with scanned_file(str(path), stamp):
+				self.fail('opened an input through a replaced directory')
 
 	def test_overlapping_builds(self):
 		first, second = self.records(), self.records()

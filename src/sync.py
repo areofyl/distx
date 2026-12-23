@@ -20,9 +20,24 @@ from .hooks import adapters
 from .messages import MODES, Request, parse_reply
 from .transfer import BLOCK, SIZE, compression_mode, fingerprint, read_exact, send_blocks
 
+def open_input(name):
+	# Recheck the entire relative path when reopening a scanned file for upload.
+	*parents, leaf = name.split('/')
+	fd = None
+	try:
+		for part in parents:
+			next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+			if fd is not None:
+				os.close(fd)
+			fd = next_fd
+		return os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+	finally:
+		if fd is not None:
+			os.close(fd)
+
 @contextmanager
 def scanned_file(name, identity):
-	with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as f:
+	with os.fdopen(open_input(name), 'rb') as f:
 		if artifact_stamp(os.fstat(f.fileno())) != identity:
 			sys.exit('distx: changed during scan: ' + name)
 		yield f

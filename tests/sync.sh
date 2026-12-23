@@ -80,6 +80,25 @@ fi
 grep -q 'cannot check ignored files' "$tmp/error"
 test ! -s "$tmp/actual"
 
+# A directory can become a symlink between enumeration and hashing.
+mkdir -p "$project/changed/nested"
+echo input > "$project/changed/nested/file"
+export REAL_GIT="$(command -v git)"
+cat > "$tmp/bin/git" <<'SH'
+#!/bin/sh
+set -eu
+if [ "$3" = check-ignore ]; then
+	mv "$2/changed" "$2/moved"
+	ln -s moved "$2/changed"
+fi
+exec "$REAL_GIT" "$@"
+SH
+if PATH="$tmp/bin:$PATH" ./distx sync --dry-run --include changed "$project" >"$tmp/actual" 2>"$tmp/error"; then
+	exit 1
+fi
+grep -q 'changed/nested/file' "$tmp/error"
+test ! -s "$tmp/actual"
+
 # Offline replay counts one 12-byte reference, an 11-byte literal and a checksum.
 dd if=/dev/zero of="$tmp/old file" bs=8192 count=1 2>/dev/null
 (cat "$tmp/old file"; printf abc) > "$tmp/new file"
