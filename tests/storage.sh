@@ -19,7 +19,7 @@ import hashlib, os, sys
 from pathlib import Path
 from io import BytesIO
 from src.cas import Inputs
-from src.storage import manage, private_dir, usage, workspaces
+from src.storage import ObjectStore, object_pool, manage, private_dir, usage, workspaces
 from src.transfer import BLOCK, SIZE
 root = Path(sys.argv[1]) / 'accounting'
 root.mkdir()
@@ -39,7 +39,7 @@ for prefix in ('', 'b3-'):
 		assert 'input checksum mismatch' in str(error)
 	else:
 		raise AssertionError('accepted corrupt input')
-	assert not list((root / 'objects').iterdir())
+	assert not list(ObjectStore(root / 'objects').entries())
 
 # Both workers see a miss before either transfer completes. Publication
 # must converge on one object while each build gets a separate file.
@@ -68,23 +68,43 @@ for request in requests:
 	first = request.targets['dep']
 	assert first.read_bytes() == payload
 	first.unlink()
+pool = ObjectStore(base / 'objects')
 for request in requests:
-	assert (request.root / address).samefile(base / 'objects' / address)
+	assert request.pins.path(address).samefile(pool.path(address))
+# Both digest formats shard on content, never on the b3- prefix.
+assert pool.path('b3-' + address).parent.name == address[:2]
+assert requests[0].pins.path(address).parent.name == address[:2]
+assert requests[0].targets['dep'].parent.name == address[:2]
+# Simulate a prior release with an already initialized flat index.
+flat = base / 'objects' / address
+pool.path(address).rename(flat)
+(base / 'objects' / '.lock').write_bytes(b'1')
+with object_pool(base) as upgraded:
+	assert upgraded.path(address).samefile(requests[0].pins.path(address))
+assert not flat.exists()
+unsafe = private_dir(root / 'unsafe')
+(unsafe / address[:2]).symlink_to(base)
+try:
+	ObjectStore(unsafe).path(address)
+except SystemExit as error:
+	assert 'unsafe workspace directory' in str(error)
+else:
+	raise AssertionError('accepted a symlink as a cache shard')
 # Upgrading the worker should make existing cache entries available too.
-assert old.samefile(base / 'objects' / old_address)
+assert old.samefile(pool.path(old_address))
 manage('remove', legacy.name, True)
-assert not (base / 'objects' / old_address).exists()
+assert not pool.path(old_address).exists()
 rows, total, _ = manage('list', None, False)
 assert len(rows) == 2
-assert total == sum(row[1] for row in rows) - (base / 'objects' / address).stat().st_blocks * 512
+assert total == sum(row[1] for row in rows) - pool.path(address).stat().st_blocks * 512
 # Previewing a prune must retain all blocks still owned by the kept checkout.
 rows, remaining, _ = manage('prune', 0, False, keep='b' * 64)
 assert remaining == usage(base / ('b' * 64))
 # Releasing one checkout cannot invalidate the other checkout's reference.
 manage('remove', 'a' * 64, True)
-assert (base / 'objects' / address).samefile(requests[1].root / address)
+assert pool.path(address).samefile(requests[1].pins.path(address))
 manage('prune', 0, True)
-assert not (base / 'objects' / address).exists()
+assert not pool.path(address).exists()
 
 PY
 cd "$tmp/first project"
@@ -97,7 +117,7 @@ base=$WORKER/.distx/workspaces
 test -d "$base/$id/tree"
 grep -q input "$base/$id/manifest.json"
 # Corrupted or substituted objects trigger a fresh upload before execution.
-set -- "$base/$id/objects/"*
+set -- "$base/$id/objects/"*/*
 test "$#" -eq 1 && test -f "$1"
 object=$1
 restore() {
@@ -120,7 +140,7 @@ for text in second third fourth; do
 	echo "$text" > input
 	restore
 done
-set -- "$base/$id/objects/"*
+set -- "$base/$id/objects/"*/*
 test "$#" -eq 2
 if "$distx" workspace remove test-host ../worker --apply 2>/dev/null; then exit 1; fi
 "$distx" workspace remove test-host "$id" > "$tmp/preview"
@@ -152,7 +172,7 @@ with open(sys.argv[2]) as lock:
 		assert result.returncode and b'busy' in result.stdout, result
 PY
 test -e "$base/$id/tree/input"
-set -- "$base/objects/"*
+set -- "$base/objects/"*/*
 test "$#" -eq 2
 "$distx" workspace list test-host > "$tmp/list"
 if grep -q second "$tmp/list"; then exit 1; fi

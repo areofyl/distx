@@ -7,7 +7,7 @@ import shutil
 import stat
 import sys
 
-from .storage import ADDRESS, collect_objects, object_pool, private_dir
+from .storage import ADDRESS, ObjectStore, collect_objects, object_pool, private_dir
 from .transfer import BLOCK, read_exact, receive_blocks
 
 # The worker may have no BLAKE3 library. In that case the client also sends
@@ -63,20 +63,22 @@ class Incoming:
 class Inputs:
 	def __init__(self, project, staging, files, changed):
 		self.workspaces = project.parent
-		self.root = project / 'objects'
+		self.pins = ObjectStore(project / 'objects')
 		if changed:
-			private_dir(self.root)
+			private_dir(self.pins.root)
+			self.pins.migrate()
 		self.staging = staging
+		self.blobs = ObjectStore(staging)
 		self.files = files
 		self.uploads = []
 		self.copies = {}
 		self.targets = {}
 		first = {}
 		for index, name in enumerate(changed):
-			self.targets[name] = staging / str(index)
 			address, _, size = files[name]
 			if not ADDRESS.fullmatch(address) or type(size) is not int or size < 0:
 				sys.exit('distx: invalid input address or size')
+			self.targets[name] = self.blobs.path(address).with_name(str(index))
 			if address in first:
 				origin = first[address]
 				if files[origin][2] != size:
@@ -90,17 +92,17 @@ class Inputs:
 			with object_pool(self.workspaces) as pool:
 				for address in first:
 					try:
-						os.link(pool / address, self.root / address, follow_symlinks=False)
+						os.link(pool.path(address), self.pins.path(address), follow_symlinks=False)
 					except (FileExistsError, FileNotFoundError):
 						pass
 		for address, name in first.items():
-			if not restore(self.root / address, self.targets[name], address, files[name][2]):
+			if not restore(self.pins.path(address), self.targets[name], address, files[name][2]):
 				self.uploads.append(name)
 
 	def receive(self, source, codec, inline):
 		for name in self.uploads:
 			address, _, size = self.files[name]
-			blob = self.staging / address
+			blob = self.blobs.path(address)
 			with blob.open('xb') as dst, self.targets[name].open('wb') as target:
 				writer = Incoming(dst, target)
 				receive_blocks(source, writer, size, codec=codec)
@@ -121,34 +123,36 @@ class Inputs:
 		with object_pool(self.workspaces) as pool:
 			for name in self.uploads:
 				address, _, size = self.files[name]
-				blob = self.staging / address
+				blob = self.blobs.path(address)
 				try:
-					os.link(blob, pool / address)
+					os.link(blob, pool.path(address))
 				except FileExistsError:
-					candidate = self.staging / ('existing-' + address)
-					os.link(pool / address, candidate, follow_symlinks=False)
+					candidate = blob.with_name('existing-' + address)
+					os.link(pool.path(address), candidate, follow_symlinks=False)
 					conflicts[address] = candidate, size
 				else:
-					os.replace(blob, self.root / address)
+					os.replace(blob, self.pins.path(address))
 		for address, (candidate, size) in conflicts.items():
 			if restore(candidate, None, address, size):
-				os.replace(candidate, self.root / address)
+				os.replace(candidate, self.pins.path(address))
 			else:
 				# Repair both names atomically without modifying the bad
 				# inode in place. Other workspaces verify their own links.
-				blob = self.staging / address
+				blob = self.blobs.path(address)
 				with object_pool(self.workspaces) as pool:
-					os.replace(blob, pool / address)
-					os.link(pool / address, blob)
-					os.replace(blob, self.root / address)
+					os.replace(blob, pool.path(address))
+					os.link(pool.path(address), blob)
+					os.replace(blob, self.pins.path(address))
 
 	def trim(self, old):
 		# Keep the current and preceding manifests for short edit/revert cycles.
+		private_dir(self.pins.root)
 		keep = {info[0] for info in self.files.values()}
 		keep.update(info[0] for info, _ in old.values())
-		expired = [name for name in os.listdir(private_dir(self.root))
-			if name not in keep and ADDRESS.fullmatch(name)]
-		for address in expired:
-			(self.root / address).unlink(missing_ok=True)
+		expired = []
+		for path in self.pins.entries():
+			if path.name not in keep:
+				path.unlink(missing_ok=True)
+				expired.append(path.name)
 		if expired:
 			collect_objects(self.workspaces, expired)

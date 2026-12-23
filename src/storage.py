@@ -60,6 +60,42 @@ def workspace_lock(project, create=False):
 	finally:
 		os.close(fd)
 
+class ObjectStore:
+	"""Keep each directory small, even while staging a large checkout."""
+	def __init__(self, root):
+		self.root = root
+		self.dirs = {}
+
+	def path(self, address):
+		# Both SHA-256 and b3- addresses end in 64 hexadecimal digits.
+		prefix = address[-64:-62]
+		if prefix not in self.dirs:
+			self.dirs[prefix] = private_dir(self.root / prefix)
+		return self.dirs[prefix] / address
+
+	def entries(self):
+		# Include legacy flat pins until their workspace next changes.
+		for name in os.listdir(self.root):
+			if ADDRESS.fullmatch(name):
+				yield self.root / name
+			elif re.fullmatch('[0-9a-f]{2}', name):
+				shard = private_dir(self.root / name)
+				for address in os.listdir(shard):
+					if ADDRESS.fullmatch(address) and address[-64:-62] == name:
+						yield shard / address
+
+	def migrate(self):
+		for address in os.listdir(self.root):
+			if ADDRESS.fullmatch(address):
+				old = self.root / address
+				target = self.path(address)
+				if stat.S_ISREG(old.lstat().st_mode):
+					try:
+						os.link(old, target, follow_symlinks=False)
+					except FileExistsError:
+						pass
+					old.unlink()
+
 def index_existing(root, pool):
 	# Older workers kept only per-project objects. Index them once without
 	# opening build trees. Every hit still goes through content verification.
@@ -69,13 +105,12 @@ def index_existing(root, pool):
 			info = objects.lstat()
 			if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
 				continue
-			with os.scandir(objects) as entries:
-				for entry in entries:
-					if ADDRESS.fullmatch(entry.name) and entry.is_file(follow_symlinks=False):
-						try:
-							os.link(entry.path, pool / entry.name, follow_symlinks=False)
-						except (FileExistsError, FileNotFoundError):
-							pass
+			for entry in ObjectStore(objects).entries():
+				if stat.S_ISREG(entry.lstat().st_mode):
+					try:
+						os.link(entry, pool.path(entry.name), follow_symlinks=False)
+					except (FileExistsError, FileNotFoundError):
+						pass
 		except FileNotFoundError:
 			continue
 
@@ -90,10 +125,15 @@ def object_pool(root):
 			sys.exit('distx: invalid object lock')
 		fcntl.flock(fd, fcntl.LOCK_EX)
 		# Mark completion only after the pass so interruption is retryable.
-		if not os.fstat(fd).st_size:
-			index_existing(root, pool)
-			os.write(fd, b'1')
-		yield pool
+		store = ObjectStore(pool)
+		version = os.read(fd, 1)
+		if version != b'2':
+			store.migrate()
+			if not version:
+				index_existing(root, store)
+			os.lseek(fd, 0, os.SEEK_SET)
+			os.write(fd, b'2')
+		yield store
 	finally:
 		os.close(fd)
 
@@ -102,12 +142,9 @@ def collect_objects(root, addresses=None):
 	if not (root / 'objects').exists():
 		return
 	with object_pool(root) as pool:
-		if addresses is None:
-			addresses = os.listdir(pool)
-		for address in addresses:
-			if not ADDRESS.fullmatch(address):
-				continue
-			path = pool / address
+		paths = pool.entries() if addresses is None else (
+			pool.path(address) for address in addresses if ADDRESS.fullmatch(address))
+		for path in paths:
 			try:
 				if path.lstat().st_nlink == 1:
 					path.unlink()
