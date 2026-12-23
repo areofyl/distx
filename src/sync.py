@@ -163,7 +163,7 @@ def workspace(manifest, host, receiver, worker=None, client=None, cache=None):
 			response = json.loads(proc.stdout.readline())
 		if isinstance(response, list) and len(response) == 2 and response[0] == 'error':
 			sys.exit(response[1])
-		plan = parse_reply(response)
+		plan = parse_reply(response, files)
 		needed = plan.uploads
 		if plan.compress != compress and not (compress == 'zstd' and plan.compress == 'zlib'):
 			sys.exit('distx: invalid workspace compression mode')

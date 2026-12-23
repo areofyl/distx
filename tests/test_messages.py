@@ -18,11 +18,16 @@ class WorkspaceMessages(unittest.TestCase):
 			parse_request(list(request._replace(mode='unknown')))
 
 	def test_reply(self):
-		reply = Reply(removed=2, reused=3, uploads=['input'], compress=None, candidates=['out'])
-		self.assertEqual(parse_reply(json.loads(json.dumps(reply))), reply)
+		reply = Reply(removed=2, reused=1, uploads=['input'], compress=None, candidates=['out'])
+		files = {'input': None, 'cached': None}
+		self.assertEqual(parse_reply(json.loads(json.dumps(reply)), files), reply)
+		for invalid in (reply._replace(uploads=['other']), reply._replace(uploads=['input', 'input']),
+				reply._replace(reused=2), reply._replace(removed=-1), reply._replace(candidates='out')):
+			with self.assertRaises(ValueError):
+				parse_reply(list(invalid), files)
 
 	def test_mismatched_headers(self):
-		for parse in (parse_request, parse_reply):
+		for parse in (parse_request, lambda fields: parse_reply(fields, {})):
 			for fields in ({}, None, [], ['manifest'], [None] * 14):
 				with self.assertRaises(ValueError):
 					parse(fields)

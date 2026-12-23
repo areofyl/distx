@@ -15,7 +15,17 @@ def parse_request(fields):
 		raise ValueError('distx: unknown workspace output mode')
 	return request
 
-def parse_reply(fields):
+def parse_reply(fields, files):
 	if not isinstance(fields, list) or len(fields) != len(Reply._fields):
 		raise ValueError('invalid workspace reply')
-	return Reply(*fields)
+	reply = Reply(*fields)
+	for names in (reply.uploads, reply.candidates):
+		if (not isinstance(names, list) or not all(isinstance(name, str) for name in names)
+				or len(set(names)) != len(names)):
+			raise ValueError('invalid workspace file list')
+	if any(name not in files for name in reply.uploads):
+		raise ValueError('worker requested an input outside the manifest')
+	if (type(reply.removed) is not int or reply.removed < 0 or type(reply.reused) is not int
+			or not 0 <= reply.reused <= len(files) - len(reply.uploads)):
+		raise ValueError('invalid workspace file counts')
+	return reply
