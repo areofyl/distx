@@ -20,6 +20,8 @@ def history_path(args):
 	if folder == Path.cwd() or Path.cwd() in folder.parents:
 		raise ValueError('history directory must be outside the source tree')
 	identity = [os.getcwd(), args.host, args.path, args.build]
+	if args.replay:
+		identity.append(True)
 	key = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
 	return folder / (key + '.json')
 
@@ -48,18 +50,31 @@ def run(args):
 	paths = inventory()
 	entries = {name: (st.st_size, bool(st.st_mode & 0o111), st.st_mtime_ns)
 		for name, st in paths.items()}
-	if not args.build and args.path not in paths:
+	target = args.path
+	allowed = paths if args.build else {args.path}
+	digests = None
+	if args.replay:
+		target = json.loads(Path(args.path).read_bytes())
+		if (not isinstance(target, list) or not target or
+				not all(isinstance(name, str) and name in paths for name in target)):
+			raise ValueError('invalid replay list or missing input')
+		allowed = set(target)
+		if len(allowed) != len(target):
+			raise ValueError('duplicate replay input')
+		# Empty files reach EOF from metadata alone, without a fetch.
+		digests = {name: hashlib.sha256(b'').digest() for name in target if not paths[name].st_size}
+	elif not args.build and args.path not in paths:
 		raise ValueError('probe path is missing or excluded')
 	command = [DISTX, 'run', '--sync', '--generic', '--host', args.host, 'python3', '-B', 'probe_fs.py']
-	predictions = predict(history, paths if args.build else {args.path})
+	predictions = [name for name in predict(history, allowed) if paths[name].st_size]
 	planned = set(predictions)
 	fetched = set()
 	sent = 0
 	with subprocess.Popen(command, cwd=HERE / 'worker', stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
-		request = [entries, args.path, args.metadata_only, args.mount, args.build, predictions]
+		request = [entries, target, args.metadata_only, args.mount, args.build, predictions]
 		manifest = send(proc.stdin, json.dumps(request).encode())
 		# Stream all predicted files without a per-file worker round trip.
-		pushed = sum(upload(proc.stdin, paths, name) for name in predictions)
+		pushed = sum(upload(proc.stdin, paths, name, digests) for name in predictions)
 		proc.stdin.flush()
 		for line in proc.stdout:
 			kind, data = json.loads(line)
@@ -68,18 +83,22 @@ def run(args):
 			if kind == 'done':
 				result = data
 				break
-			if (kind != 'fetch' or not isinstance(data, str) or data not in paths or
-					(not args.build and data != args.path) or args.metadata_only or data in fetched or data in planned):
+			if (kind != 'fetch' or not isinstance(data, str) or data not in allowed or
+					args.metadata_only or data in fetched or data in planned):
 				raise ValueError('unexpected file request')
 			fetched.add(data)
-			sent += upload(proc.stdin, paths, data)
+			sent += upload(proc.stdin, paths, data, digests)
 			proc.stdin.flush()
 		else:
 			raise RuntimeError('filesystem worker did not finish')
 		proc.stdin.close()
 		if proc.wait():
 			raise RuntimeError('filesystem worker failed')
-	if args.build:
+	if args.replay:
+		if allowed != digests.keys() or result['sha256'] != hashlib.sha256(
+				b''.join(digests[name] for name in target)).hexdigest():
+			raise ValueError('replay contents differ from uploaded inputs')
+	elif args.build:
 		if result['sha256'] != args.expect_sha256.lower():
 			raise ValueError('output differs from reference: ' + result['sha256'])
 	elif (result['size'], result['executable'], result['mtime_ns']) != entries[args.path]:
@@ -102,6 +121,7 @@ def run(args):
 if __name__ == '__main__':
 	parser = argparse.ArgumentParser(description=__doc__)
 	parser.add_argument('--host', required=True)
+	parser.add_argument('--replay', action='store_true', help='read every path in a history JSON file through unmounted FUSE callbacks')
 	parser.add_argument('--history', type=Path, help='learn inputs in this directory outside the source tree')
 	parser.add_argument('--mount', action='store_true', help='use a temporary kernel mount on the worker')
 	parser.add_argument('--metadata-only', action='store_true')
@@ -110,6 +130,8 @@ if __name__ == '__main__':
 	parser.add_argument('--build', nargs=argparse.REMAINDER,
 		help='run a trusted command in a temporary directory with DISTX_SOURCE pointing to the mount')
 	args = parser.parse_args()
+	if args.replay and (args.mount or args.metadata_only or args.build is not None):
+		parser.error('--replay is a separate, unmounted read test')
 	if args.history and args.metadata_only:
 		parser.error('--metadata-only cannot use prefetch history')
 	if args.build is not None:

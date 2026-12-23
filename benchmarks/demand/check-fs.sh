@@ -68,6 +68,20 @@ r = json.load(open("../result"))
 assert r["prefetched"] == r["hits"] == 1 and r["fetched"] == 0'
 if probe --history . current 2>../error; then exit 1; fi
 
+printf '["empty","current","nested/a file"]\n' > ../reads.json
+probe --replay --history ../replays ../reads.json
+cp ../result ../cold
+probe --replay --history ../replays ../reads.json
+python3 -c 'import json
+cold = json.load(open("../cold"))
+warm = json.load(open("../result"))
+assert cold["sha256"] == warm["sha256"] and warm["replayed"] == 3
+assert cold["fetched"] == 2 and cold["prefetched"] == 0
+assert warm["hits"] == warm["prefetched"] == 2 and warm["fetched"] == 0'
+printf '[".env"]\n' > ../reads.json
+if probe --replay ../reads.json 2>../error; then exit 1; fi
+grep -q 'invalid replay list' ../error
+
 if [ "${2:-}" = --mount ]; then
 	predict() {
 		probe --mount --history ../builds \

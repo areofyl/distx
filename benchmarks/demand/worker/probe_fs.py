@@ -70,6 +70,26 @@ def probe(source, name, metadata_only):
 		result['sha256'] = h.hexdigest()
 	return result
 
+def replay(source, names):
+	# Repeat the input set without running a compiler or requiring a mount.
+	# Digest each file independently to check the bytes in request order.
+	lib = source.lib
+	buf = c.create_string_buffer(65536)
+	result = hashlib.sha256()
+	for name in names:
+		path = b'/' + os.fsencode(name)
+		check(lib.probe_open(path, os.O_RDONLY))
+		offset = 0
+		digest = hashlib.sha256()
+		while True:
+			n = check(lib.probe_read(path, buf, len(buf), offset))
+			if not n:
+				break
+			digest.update(buf[:n])
+			offset += n
+		result.update(digest.digest())
+	return dict(replayed=len(names), sha256=result.hexdigest())
+
 def main():
 	entries, path, metadata_only, mount, command, predictions = json.loads(receive(sys.stdin.buffer))
 	with tempfile.TemporaryDirectory(dir='.') as work, tempfile.TemporaryFile(dir=work) as cache:
@@ -80,7 +100,9 @@ def main():
 		source.preload(predictions, lambda: receive(sys.stdin.buffer))
 		loaded = monotonic()
 		try:
-			if mount:
+			if isinstance(path, list):
+				result = replay(source, path)
+			elif mount:
 				from mount_fs import mounted, check_file, build
 				with mounted(source) as root:
 					result = build(root, command, path) if command else check_file(root, path, metadata_only)

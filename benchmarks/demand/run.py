@@ -5,6 +5,7 @@ Static programs and unhooked calls can miss inputs and still exit successfully.
 Use --result with --expect-sha256 to compare against a known-good build.
 """
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -33,7 +34,7 @@ def inventory():
 			paths[name] = info
 	return paths
 
-def upload(stream, paths, name):
+def upload(stream, paths, name, digests=None):
 	expected = paths[name]
 	def verify(info):
 		if (not os.path.samestat(info, expected) or info.st_ctime_ns != expected.st_ctime_ns
@@ -45,6 +46,8 @@ def upload(stream, paths, name):
 			verify(os.fstat(f.fileno()))
 			data = f.read()
 			verify(os.fstat(f.fileno()))
+	if digests is not None:
+		digests[name] = hashlib.sha256(data).digest()
 	return send(stream, bytes([bool(expected.st_mode & 0o111)]) + data)
 
 def run(args):
