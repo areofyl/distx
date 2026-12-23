@@ -366,6 +366,8 @@ def request(line, stack):
 
 	# Snapshot after uploads and while holding the workspace lock. Keep the
 	# report on the diagnostic stream, including partial outputs on failure.
+	if output:
+		original = stamp(destination(output))
 	if discover or automatic:
 		before = snapshot(root)
 	try:
@@ -373,6 +375,14 @@ def request(line, stack):
 	except OSError as e:
 		relay((f'distx: {e}\n').encode(), 'stderr')
 		status = 127 if isinstance(e, FileNotFoundError) else 126
+	# A failed recipe can leave a newer target that a timestamp-based build
+	# will accept on retry. Keep its last failed version outside the tree.
+	if status and output:
+		path = destination(output)
+		current_output = stamp(path)
+		if current_output and current_output != original:
+			failed = storage.private_dir(project / 'failed')
+			os.replace(path, failed / hashlib.sha256(os.fsencode(output)).hexdigest())
 	if discover or automatic:
 		after = snapshot(root)
 		if discover or status:

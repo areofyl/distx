@@ -408,6 +408,24 @@ if remote --output local-link/outside true; then exit 1; fi
 test ! -e "$tmp/outside"
 if remote --no-sync --output file true; then exit 1; fi
 
+# Failed targets must not be eligible for a later up-to-date build.
+(
+	mkdir "$tmp/retry"
+	cd "$tmp/retry"
+	printf 'result: input\n\tcp input result\n\tgrep -q good result\n' > Makefile
+	printf good > input
+	remote --output result make
+	if remote --output result false; then exit 1; fi
+	remote --output result true
+	printf broken > input
+	if remote --output result make -B; then exit 1; fi
+	if remote --output result make; then exit 1; fi
+	test "$(cat result)" = good
+	printf good-again > input
+	remote --output result make
+	cmp input result
+)
+
 # Profiling is per invocation. Keep timings out of command stdout and files.
 "$distx" run --profile --host test-host --output build/profile sh -c \
 	'printf result; cat > build/profile' < "$distx" > "$tmp/result" 2>"$tmp/log"
