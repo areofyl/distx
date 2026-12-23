@@ -69,7 +69,7 @@ int run_stage(const char *stage, char *args[], int input, int output) {
 }
 
 int run_ssh(char *host, char *args[], int input, int output) {
-	/* SSH sends one command string to the remote shell. Quote each argument. */
+	/* SSH sends one command string to the remote shell. Quote each argument */
 	size_t size = 0;
 	for (int i = 0; args[i]; i++) {
 		size += 4 * strlen(args[i]) + 3;
