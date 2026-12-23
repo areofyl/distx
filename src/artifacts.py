@@ -1,5 +1,6 @@
 """Cache local signatures and stage verified outputs on the client."""
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
+import fcntl
 import hashlib
 import json
 import os
@@ -99,11 +100,20 @@ class InstalledOutputs:
 				inputs.pop(name, None)
 		self.inputs = inputs
 
-	def remember(self, names):
+	@contextmanager
+	def lock(self):
 		self.path.parent.parent.mkdir(mode=0o700, exist_ok=True)
+		self.path.parent.mkdir(mode=0o700, exist_ok=True)
+		with self.path.with_suffix('.lock').open('a') as lock:
+			fcntl.flock(lock, fcntl.LOCK_EX)
+			yield
+
+	def remember(self, names):
+		# Another build may have published disjoint outputs while we waited.
+		records = load_outputs(self.path)
 		for name in names:
-			self.stamps[name] = artifact_stamp(os.lstat(name))
-		save_outputs(self.path, self.stamps)
+			records[name] = artifact_stamp(os.lstat(name))
+		save_outputs(self.path, records)
 
 def check_destination(name, expected):
 	path = output_path(name)
@@ -274,48 +284,50 @@ def receive_outputs(proc, output, verbose, stamps, client, cache, profile, codec
 			status = proc.wait() or status
 		if status:
 			return status
-		# The forked helper may outlive a cancelled CLI. Discard its staged files.
-		if client is not None and select([client], [], [], 0)[0]:
-			sys.exit('distx: workspace client disconnected')
-		if output and not pending and output not in unchanged:
-			sys.exit('distx: missing build output')
-		# A different command may have produced the same output before. It
-		# wasn't a delta basis, but still has a verified local identity.
-		if installed is not None:
+		with installed.lock() if installed is not None and pending else nullcontext():
+			# The forked helper may outlive a cancelled CLI. Discard its staged files.
+			if client is not None and select([client], [], [], 0)[0]:
+				sys.exit('distx: workspace client disconnected')
+			if output and not pending and output not in unchanged:
+				sys.exit('distx: missing build output')
+			# A different command may have produced the same output before. It
+			# wasn't a delta basis, but still has a verified local identity.
+			if installed is not None:
+				for name in pending:
+					if name in installed.stamps:
+						stamps[name] = installed.stamps[name]
+			# Validate the entire batch before publishing any file.
+			for name in unchanged:
+				check_destination(name, stamps[name])
+				if verbose:
+					print(f'[distx] Unchanged {name} (download skipped)', file=sys.stderr)
 			for name in pending:
-				if name in installed.stamps:
-					stamps[name] = installed.stamps[name]
-		# Validate the entire batch before publishing any file.
-		for name in unchanged:
-			check_destination(name, stamps[name])
-			if verbose:
-				print(f'[distx] Unchanged {name} (download skipped)', file=sys.stderr)
-		for name in pending:
-			check_destination(name, stamps.get(name))
-		for name, tmp in pending.items():
-			if name in stamps:
-				if len(pending) > 1:
-					check_destination(name, stamps[name])
-				os.replace(tmp, name)
-			else:
-				# An exclusive link also protects a file created after the check.
-				try:
-					os.link(tmp, name)
-				except FileExistsError:
-					sys.exit('distx: local output changed during build: ' + name)
-			if verbose:
-				received, size, reused, patched = stats[name]
-				if patched:
-					print(f'[distx] Patched {patched} bytes of {name}', file=sys.stderr)
-				print(f'[distx] Retrieved {name} ({received} bytes transferred for {size} bytes, '
-					f'{reused} reused locally)', file=sys.stderr)
+				check_destination(name, stamps.get(name))
+			for name, tmp in pending.items():
+				if name in stamps:
+					if len(pending) > 1:
+						check_destination(name, stamps[name])
+					os.replace(tmp, name)
+				else:
+					# An exclusive link also protects a file created after the check.
+					try:
+						os.link(tmp, name)
+					except FileExistsError:
+						sys.exit('distx: local output changed during build: ' + name)
+				if verbose:
+					received, size, reused, patched = stats[name]
+					if patched:
+						print(f'[distx] Patched {patched} bytes of {name}', file=sys.stderr)
+					print(f'[distx] Retrieved {name} ({received} bytes transferred for {size} bytes, '
+						f'{reused} reused locally)', file=sys.stderr)
+				if name not in stamps:
+					os.unlink(tmp)
+			if installed is not None and pending:
+				installed.remember(pending)
 	finally:
 		for tmp in pending.values():
 			try:
 				os.unlink(tmp)
 			except FileNotFoundError:
 				pass
-	# Removing the staging link changes the published inode's ctime.
-	if installed is not None and pending:
-		installed.remember(pending)
 	return 0

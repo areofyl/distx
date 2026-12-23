@@ -112,6 +112,7 @@ TEST_OBJECTS = .distx-test/main.o .distx-test/1.o .distx-test/2.o .distx-test/3.
 
 .PHONY: test test-sync $(TEST_OBJECTS) clean
 test-sync: distx
+	python3 -B -m unittest discover -s tests -p test_artifacts.py
 	sh tests/generic.sh $(ADAPTERS)
 	sh tests/storage.sh
 	@if test "$(ADAPTERS)" = 1; then \
