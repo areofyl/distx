@@ -91,7 +91,7 @@ build/workspace.o: src/workspace.c src/scan.h src/workspace.h src/process.h src/
 # Embed the helper so a standalone distx binary can run it on both machines.
 WORKER_PY = src/cas.py src/tree.py src/command.py src/outputs.py src/receiver.py
 build/sync.inc: src/embed.py src/sync.py src/artifacts.py src/transfer.py src/changes.py \
-	src/products.py src/storage.py src/hooks.py $(WORKER_PY) build/config.h $(ADAPTER_PY_$(ADAPTERS))
+	src/messages.py src/products.py src/storage.py src/hooks.py $(WORKER_PY) build/config.h $(ADAPTER_PY_$(ADAPTERS))
 	@mkdir -p build
 	python3 src/embed.py $(ADAPTERS) > $@.tmp
 	mv $@.tmp $@
@@ -115,7 +115,7 @@ TEST_OBJECTS = .distx-test/main.o .distx-test/1.o .distx-test/2.o .distx-test/3.
 
 .PHONY: test test-sync $(TEST_OBJECTS) clean
 test-sync: distx
-	python3 -B -m unittest discover -s tests -p test_artifacts.py
+	python3 -B -m unittest discover -s tests -p 'test_*.py'
 	sh tests/generic.sh $(ADAPTERS)
 	sh tests/storage.sh
 	@if test "$(ADAPTERS)" = 1; then \

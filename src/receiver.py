@@ -1,5 +1,4 @@
 """Coordinate workspace requests and keep caches local to one worker session."""
-from collections import namedtuple
 from contextlib import ExitStack
 import json
 from pathlib import Path
@@ -12,13 +11,10 @@ import zlib
 from . import storage
 from .cas import Inputs
 from .command import Build, read_stdin, relay
+from .messages import Reply, parse_request
 from .outputs import matches_result, remember_signatures, send_outputs, snapshot_bases
 from .transfer import compression_mode, read_exact
 from .tree import Manifest, Workspace
-
-# Wire order matches the header sent by sync.workspace.
-Request = namedtuple('Request', 'key files command requested parser compress version local_outputs '
-	'profile reuse kib discover automatic generic')
 
 class Session:
 	def __init__(self, source, version):
@@ -30,10 +26,7 @@ class Session:
 		self.signatures = {}
 
 	def handle(self, line):
-		fields = json.loads(line)
-		if not isinstance(fields, list) or len(fields) != len(Request._fields):
-			sys.exit('distx: invalid workspace request')
-		request = Request(*fields)
+		request = parse_request(json.loads(line))
 		if self.persistent and request.version != self.version:
 			sys.exit('distx: workspace worker changed. Disconnect and reconnect to update it.')
 		storage.check_key(request.key)
@@ -59,8 +52,9 @@ class Session:
 		inline = local is not None
 		with tempfile.TemporaryDirectory(dir=tree.project) as directory:
 			inputs = Inputs(tree.project, Path(directory), files, needed)
-			print(json.dumps([inputs.uploads, len(removed), build.candidates, compress,
-				len(needed) - len(inputs.uploads)]), flush=True)
+			reply = Reply(uploads=inputs.uploads, removed=len(removed), candidates=build.candidates,
+				compress=compress, reused=len(needed) - len(inputs.uploads))
+			print(json.dumps(reply), flush=True)
 			if not inline:
 				local = json.loads(self.source.readline())
 			cache_update = remember_signatures(self.signatures, local) if self.persistent else None
@@ -72,7 +66,7 @@ class Session:
 
 		# Only the immediately preceding successful request can be reused.
 		result_key = None
-		if request.reuse and self.persistent and inline and len(request.requested) == 1:
+		if request.mode == 'reuse' and self.persistent and inline and len(request.requested) == 1:
 			output = request.requested[0]
 			result_key = (self.manifest.identity, request.command, output)
 			if (not needed and not removed and local.get(output) and self.last_result

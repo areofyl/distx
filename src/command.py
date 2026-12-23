@@ -77,18 +77,20 @@ class Build:
 			self.parse = self.tools.PARSERS[request.parser]
 			self.hints = tree.project / (request.parser + '-outputs.json')
 			self.candidates = load_outputs(self.hints) or []
-		if request.automatic or request.discover:
+		self.automatic = request.mode == 'auto' and not self.parse
+		self.report_only = request.mode == 'report'
+		if self.automatic or self.report_only:
 			key = product_key(request.command, self.tools)
 			self.history = tree.project / 'products' / key
 			self.selected = load_outputs(self.history)
-			if request.automatic:
+			if self.automatic:
 				self.candidates = sorted(self.selected)
 
 	def run(self, command_input, files):
 		request = self.request
 		root = self.tree.root
 		original = {name: stamp(self.tree.destination(name)) for name in request.requested}
-		if request.discover or request.automatic:
+		if self.report_only or self.automatic:
 			before = snapshot(root)
 		try:
 			status = execute(request.command, root, command_input, self.parse, self.artifacts, request.profile)
@@ -99,7 +101,7 @@ class Build:
 			status = 127 if isinstance(e, FileNotFoundError) else 126
 		if status:
 			self.tree.quarantine(original)
-		if request.discover or request.automatic:
+		if self.report_only or self.automatic:
 			self.discover(files, before, status)
 		return status
 
@@ -107,14 +109,14 @@ class Build:
 		# Include partial changes in the diagnostic stream on failure.
 		root = self.tree.root
 		after = snapshot(root)
-		if self.request.discover or status:
+		if self.report_only or status:
 			relay(report(before, after), 'stderr')
 		if status:
 			return
 		products = select_products(root, before, after, files, self.selected, self.tools)
 		if products != self.selected:
 			save_outputs(self.history, products)
-		if self.request.automatic:
+		if self.automatic:
 			self.artifacts.update(products)
 			if not self.artifacts:
 				relay(b'[distx] No build products detected. Use --output to select a file.\n', 'stderr')

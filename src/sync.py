@@ -17,6 +17,7 @@ from . import storage
 from .artifacts import artifact_stamp, ArtifactCache, InstalledOutputs, local_artifacts, output_path, receive_outputs, report_time
 from .changes import local_build
 from .hooks import adapters
+from .messages import MODES, Request, parse_reply
 from .transfer import BLOCK, SIZE, compression_mode, fingerprint, read_exact, send_blocks
 
 @contextmanager
@@ -69,7 +70,7 @@ def workspace(manifest, host, receiver, worker=None, client=None, cache=None):
 	start = perf_counter()
 	request = read_local(manifest)
 	mode = request['mode']
-	if mode not in ('explicit', 'reuse', 'report', 'auto'):
+	if mode not in MODES:
 		sys.exit('distx: unknown workspace output mode')
 	verbose = request['verbose']
 	profile = request['profile']
@@ -118,17 +119,17 @@ def workspace(manifest, host, receiver, worker=None, client=None, cache=None):
 			snapshot = bytes.fromhex(key) + digest
 			update = cache.manifest_update(snapshot, files, payload)
 		parser = None
-		reuse = mode == 'reuse' and inline is not None
 		if not generic:
 			try:
 				parser = adapters.prepare(command, host, automatic, verbose)
 			except (OSError, ValueError) as error:
 				print(f'distx: {error}', file=sys.stderr)
 				return 1
-			if reuse and adapters.force_build(command):
-				reuse = False
-		header = [key, update, command, outputs, parser, compress, version, inline, profile, reuse, kib,
-			mode == 'report', automatic and not parser, generic]
+			if mode == 'reuse' and adapters.force_build(command):
+				mode = 'explicit'
+		header = Request(key=key, files=update, command=command, requested=outputs, parser=parser,
+			compress=compress, version=version, local_outputs=inline, profile=profile,
+			mode=mode, kib=kib, generic=generic)
 		proc.stdin.write(json.dumps(header).encode() + b'\n')
 		if worker is not None:
 			proc.stdin.write(digest)
@@ -143,17 +144,18 @@ def workspace(manifest, host, receiver, worker=None, client=None, cache=None):
 			proc.stdin.write(payload + b'\n')
 			proc.stdin.flush()
 			response = json.loads(proc.stdout.readline())
-		if response[0] == 'error':
+		if isinstance(response, list) and len(response) == 2 and response[0] == 'error':
 			sys.exit(response[1])
-		needed, removed, candidates, selected, reused = response
-		if selected != compress and not (compress == 'zstd' and selected == 'zlib'):
+		plan = parse_reply(response)
+		needed = plan.uploads
+		if plan.compress != compress and not (compress == 'zstd' and plan.compress == 'zlib'):
 			sys.exit('distx: invalid workspace compression mode')
-		compress = selected
+		compress = plan.compress
 		if verbose:
 			print(f'[distx] Full-file compression: {compress or "off"}', file=sys.stderr)
 		if inline is None:
 			if not outputs:
-				known, stamps = local_artifacts(candidates, requested, cache, verbose, installed)
+				known, stamps = local_artifacts(plan.candidates, requested, cache, verbose, installed)
 			proc.stdin.write(json.dumps(known).encode() + b'\n')
 		sent = 0
 		for name in needed:
@@ -188,8 +190,9 @@ def workspace(manifest, host, receiver, worker=None, client=None, cache=None):
 			elif isinstance(update, list):
 				print(f'[distx] Manifest delta: {len(update[1])} updated, {len(update[2])} removed',
 					file=sys.stderr)
-			print(f'[distx] Sync: {len(needed)} sent, {len(files)-len(needed)-reused} unchanged, '
-				f'{removed} removed, {reused} reused by content', file=sys.stderr)
+			unchanged = len(files) - len(needed) - plan.reused
+			print(f'[distx] Sync: {len(needed)} sent, {unchanged} unchanged, '
+				f'{plan.removed} removed, {plan.reused} reused by content', file=sys.stderr)
 			if inline is not None and not needed and not manifest_retry:
 				print('[distx] Sync and build sent in one request', file=sys.stderr)
 			if needed:

@@ -22,7 +22,7 @@ def load_source(name):
 	return f'load({name!r}, {source!r})'
 
 def main():
-	modules = ['products', 'storage', 'transfer', 'changes']
+	modules = ['products', 'storage', 'transfer', 'changes', 'messages']
 	enabled = sys.argv[1] == '1' if len(sys.argv) > 1 else Path(__file__).with_name('adapters').is_dir()
 	if enabled:
 		modules.append('adapters')
