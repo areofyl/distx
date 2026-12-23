@@ -44,21 +44,21 @@ If the preferred host is full, distx tries the next host.
 If all slots are busy, the job waits.
 
 A slot covers one scheduled command, including any subprocesses it starts.
-For example, `distx run make -j12` runs the entire build on one host and uses one slot.
+For example, `distx run --sync make -j12` runs the entire build on one host and uses one slot.
 To schedule [individual C compilations](usage.md#distribute-individual-c-compilations), run Make locally in a project that uses `CC`.
 
 ```sh
-make -j12 CC="distx run --verbose cc"
+make -j12 CC="distx run --adapters --verbose cc"
 ```
 
 ## Choose a remote C compiler
 
-By default, distx sends a single C source file without its local headers.
+With `distx run --adapters`, distx sends a single C source file without its local headers.
 Setting `DISTX_REMOTE_CC` makes the local compiler preprocess the file before sending it.
 The value must be a single executable name or path on the worker.
 
 ```sh
-DISTX_REMOTE_CC=cc distx run --host builder cc -c main.c -o main.o
+DISTX_REMOTE_CC=cc distx run --adapters --host builder cc -c main.c -o main.o
 ```
 
 If you link locally, choose a worker compiler that produces objects compatible with your local target.
@@ -68,23 +68,24 @@ For a whole workspace build, pass the compiler to the build tool instead.
 
 ```sh
 distx sync --dry-run .
-distx run --host builder make CC=clang
+distx run --sync --host builder make CC=clang
 ```
 
 ## Set compression
 
 | `DISTX_COMPRESS` | Workspace transfers | Individual C transfers |
 | --- | --- | --- |
-| Unset | zlib | Off |
+| Unset | zstd or zlib | Off |
 | `0` | Off | Off |
-| `1` | zlib | zstd |
+| `1` | zstd or zlib | zstd |
 
+For full workspace files, distx uses zstd when both Python installations support it and falls back to zlib.
 For compressed C transfers, install `zstd` on both machines.
 Use `--profile` to compare timings on the same input.
 
 ```sh
-DISTX_COMPRESS=0 distx run --profile --host builder cc -c main.c -o main.o
-DISTX_COMPRESS=1 distx run --profile --host builder cc -c main.c -o main.o
+DISTX_COMPRESS=0 distx run --adapters --profile --host builder cc -c main.c -o main.o
+DISTX_COMPRESS=1 distx run --adapters --profile --host builder cc -c main.c -o main.o
 ```
 
 ## Restore the defaults
