@@ -42,13 +42,13 @@ Check the host settings in the shell that starts the build.
 
 ```sh
 printf 'DISTX_HOST=%s\nDISTX_HOSTS=%s\n' "$DISTX_HOST" "$DISTX_HOSTS"
-distx run --verbose --host builder cc -c test.c -o test.o
+distx run --adapters --verbose --host builder cc -c test.c -o test.o
 ```
 
 The compile should report `Executing on builder`.
 If a [host pool](configuration.md#share-work-across-hosts) seems to have no effect, unset `DISTX_HOST` and remove any explicit `--host` option.
 
-In single-file mode, distx keeps linking, preprocessing and dependency generation with flags such as `-MMD` local, even with `--host`.
+When choosing from a pool, the C adapter keeps linking, preprocessing and dependency generation with flags such as `-MMD` local.
 To run the whole build remotely, use a [workspace build](usage.md#sync-a-project).
 
 ## The linker reports `file in wrong format`
@@ -61,7 +61,8 @@ cc -dumpmachine
 ssh builder 'cc -dumpmachine'
 ```
 
-Use SSH for the remote check because `distx run --host builder cc -dumpmachine` runs locally.
+You can also check the worker with `distx run --host builder cc -dumpmachine`.
+Name the host explicitly because the C adapter keeps compiler probes local when using a pool.
 An x86-64 object cannot be linked into an AArch64 executable.
 Select a [remote cross-compiler](configuration.md#choose-a-remote-c-compiler) for the local target and rebuild the incompatible objects.
 
@@ -71,7 +72,7 @@ Select a [remote cross-compiler](configuration.md#choose-a-remote-c-compiler) fo
 If the header is available locally, preprocess on the client before sending the source.
 
 ```sh
-DISTX_REMOTE_CC=cc distx run --host builder cc -c test.c -o test.o
+DISTX_REMOTE_CC=cc distx run --adapters --host builder cc -c test.c -o test.o
 ```
 
 Replace `cc` after the equals sign with the worker's cross-compiler path if needed.
@@ -83,14 +84,15 @@ Preview the upload from the project root.
 distx sync --dry-run .
 ```
 
-If a file is absent, check whether it is a symlink, is ignored by Git or lives under an excluded directory such as `build` or `target`.
+If a file is absent, check whether it is a symlink, ignored by Git or excluded by a filter.
+With `--adapters`, preview the extra exclusions for generated files using `distx sync --dry-run --adapters .`.
 Use `git check-ignore -v -- path/to/file` in a Git checkout to find the matching rule.
 Generate missing build products on the worker.
 For scripts that need the project tree, add `--sync` before the command.
 
 ## The build succeeds but the output is missing
 
-Make leaves its outputs on the worker by default.
+Use `distx run --sync` to leave outputs on the worker or `distx build` to collect executables.
 After reviewing the sync preview, request the file explicitly.
 
 ```sh
@@ -132,7 +134,7 @@ ssh builder 'command -v zstd'
 ```
 
 Install zstd on the side where it is missing or unset `DISTX_COMPRESS` to disable compression for individual C files.
-Workspace transfers use zlib by default.
+Full workspace files use Python’s zstd support when available on both machines and zlib otherwise.
 Set [`DISTX_COMPRESS=0`](configuration.md#set-compression) to test without compression in either mode.
 
 ## The remote build is slow
