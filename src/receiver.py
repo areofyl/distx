@@ -1,6 +1,6 @@
 """Synchronize the worker tree, run the command and return its artifacts."""
 from contextlib import ExitStack
-import fcntl
+from . import storage
 import hashlib
 import selectors
 import subprocess
@@ -43,13 +43,6 @@ class PacedWriter:
 
 	def flush(self):
 		self.stream.flush()
-
-def private_dir(path):
-	path.mkdir(mode=0o700, exist_ok=True)
-	st = path.lstat()
-	if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o077:
-		sys.exit("distx: unsafe workspace directory " + str(path))
-	return path
 
 def remember_signatures(outputs):
 	# Resolve all references against the snapshot advertised by the last
@@ -106,14 +99,10 @@ def request(line, stack):
 	timings = dict(snapshot=0, check=0, chunks=0, compression=0) if profile else None
 	if persistent and version != sys.argv[1]:
 		sys.exit('distx: workspace worker changed. Disconnect and reconnect to update it.')
-	if len(key) != 64 or any(c not in '0123456789abcdef' for c in key):
-		sys.exit("distx: invalid workspace key")
-	base = private_dir(Path.home() / '.distx')
-	project = private_dir(private_dir(base / 'workspaces') / key)
-	lock = os.open(project / 'lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-	fcntl.flock(lock, fcntl.LOCK_EX)
-	stack.callback(os.close, lock)
-	root = private_dir(project / 'tree')
+	storage.check_key(key)
+	project = storage.private_dir(storage.workspaces() / key)
+	stack.enter_context(storage.workspace_lock(project, create=True))
+	root = storage.private_dir(project / 'tree')
 	manifest = project / 'manifest.json'
 	# A second session can replace this workspace while we are idle. Trust
 	# the last snapshot only while the on-disk manifest is still the same.
@@ -402,6 +391,10 @@ def main():
 	last_result = None
 	signature_cache = {}
 	source = sys.stdin.buffer
+	if sys.argv[1:] == ['--storage']:
+		action, value, apply = json.loads(source.readline())
+		print(json.dumps(storage.manage(action, value, apply)))
+		return
 	persistent = len(sys.argv) > 1
 	while True:
 		line = source.readline()

@@ -50,7 +50,7 @@ build/main.o build/session.o build/scheduler.o build/scan.o: src/scan.h
 build/workspace.o: src/scan.h src/workspace.h src/process.h src/session.h build/sync.inc
 
 # Embed the helper so a standalone distx binary can run it on both machines.
-build/sync.inc: src/embed.py src/sync.py src/artifacts.py src/transfer.py src/receiver.py src/changes.py src/products.py | build
+build/sync.inc: src/embed.py src/sync.py src/artifacts.py src/transfer.py src/receiver.py src/changes.py src/products.py src/storage.py | build
 	python3 $< > $@.tmp
 	mv $@.tmp $@
 build/process.o: src/process.h
@@ -66,6 +66,7 @@ TEST_OBJECTS = $(addprefix .distx-test/,$(addsuffix .o,main 1 2 3 4 5 6 7 8 9 10
 test-sync: distx
 	sh tests/hosts.sh
 	sh tests/sync.sh
+	sh tests/storage.sh
 	sh tests/workspace.sh
 	sh tests/workspace.sh --connected
 

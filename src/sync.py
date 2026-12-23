@@ -15,6 +15,7 @@ import threading
 from time import perf_counter
 import zlib
 
+from . import storage
 from .artifacts import ArtifactCache, InstalledOutputs, local_artifacts, output_path, receive_outputs, report_time
 from .changes import local_build
 from .transfer import BLOCK, SIZE, compression_mode, read_exact, send_blocks
@@ -185,6 +186,7 @@ def workspace(manifest, host, flags, output, command, receiver, worker=None, cli
 			if reply.startswith(b'["error",'):
 				sys.exit(json.loads(reply)[1])
 			sys.exit('distx: workspace synchronization failed')
+		storage.remember_origin(key)
 		if worker is not None and update is not None:
 			cache.remember_manifest(snapshot, payload)
 		if profile:
@@ -276,6 +278,15 @@ def serve(host, receiver):
 
 def main(receiver):
 	try:
+		if sys.argv[1] == '--storage':
+			def invoke(host, request):
+				ssh = ssh_command(host, receiver)
+				ssh[-1] += ' --storage'
+				result = subprocess.run(ssh, input=json.dumps(request).encode(), stdout=subprocess.PIPE)
+				if result.returncode:
+					sys.exit(result.returncode)
+				return json.loads(result.stdout)
+			sys.exit(storage.command(sys.argv[2:], invoke))
 		if sys.argv[1] == '--local':
 			sys.exit(local_build(sys.argv[2:]))
 		if sys.argv[1] == '--serve':

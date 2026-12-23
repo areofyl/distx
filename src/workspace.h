@@ -14,6 +14,7 @@ enum workspace_flags {
 
 _Noreturn void exec_workspace_worker(char *host);
 int run_workspace(char *host, char *args[], unsigned flags, char *output, struct selection *files);
+int manage_workspaces(char *args[]);
 int preview_workspace(const char *directory, struct selection *files);
 
 #endif

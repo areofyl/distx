@@ -22,6 +22,7 @@ static int usage(const char *program) {
 	fprintf(stderr, "       %s exec <host> <command> [args...]\n", program);
 	fprintf(stderr, "       %s ping <host> [-c count]\n", program);
 	fprintf(stderr, "       %s sync --dry-run [filters] <directory>\n", program);
+	fprintf(stderr, "       %s workspace list|remove|prune <host> [options]\n", program);
 	fprintf(stderr, "       %s worker\n", program);
 	return 1;
 }
@@ -34,6 +35,9 @@ int main(int argc, char *argv[]) {
 			"       distx exec <host> <command> [args...]\n"
 			"       distx ping <host> [-c count]\n"
 			"       distx sync --dry-run [filters] <directory>\n"
+			"       distx workspace list <host>\n"
+			"       distx workspace remove <host> <id> [--apply]\n"
+			"       distx workspace prune <host> --max-mib <size> [--apply]\n"
 			"       distx worker\n"
 			"\nCommands:\n"
 			"  run        Schedule one command. Workspace files stay remote unless --output is used.\n"
@@ -45,6 +49,7 @@ int main(int argc, char *argv[]) {
 			"  exec       Execute directly on one host without syncing or interpreting the command\n"
 			"  ping       Measure worker round trips in one session (default 1)\n"
 			"  sync       List BLAKE3 hashes and workspace paths locally without transferring files\n"
+			"  workspace  Inspect caches or preview removal of idle trees, oldest first. --apply deletes.\n"
 			"  worker     Serve PING, EXEC, EXECV, EXECI and QUIT on stdin\n"
 			"\nOptions:\n"
 			"  --host <host>  Run via SSH or use localhost to run locally\n"
@@ -90,6 +95,9 @@ int main(int argc, char *argv[]) {
 		puts("distx 0.0.1");
 		return 0;
 	}
+
+	if (argc >= 4 && !strcmp(argv[1], "workspace"))
+		return manage_workspaces(&argv[2]);
 
 	if (argc == 2 && strcmp(argv[1], "worker") == 0)
 		return run_worker();

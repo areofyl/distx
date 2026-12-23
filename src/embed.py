@@ -20,7 +20,7 @@ def load_source(name):
 	return f'load({name!r}, {source!r})'
 
 def main():
-	common = BOOTSTRAP + load_source('products') + '\n' + load_source('transfer') + '\n' + load_source('changes') + '\n'
+	common = BOOTSTRAP + load_source('products') + '\n' + load_source('storage') + '\n' + load_source('transfer') + '\n' + load_source('changes') + '\n'
 	receiver = common + load_source('receiver') + '.main()\n'
 	client = common + load_source('artifacts') + '\n' + load_source('sync') + f'.main({receiver!r})\n'
 	print(json.dumps(client))

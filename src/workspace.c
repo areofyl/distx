@@ -164,6 +164,11 @@ done:
 	return status;
 }
 
+int manage_workspaces(char *args[]) {
+	char *prefix[] = {"python3", "-I", "-c", sync_helper, "--storage"};
+	return run_helper(args, prefix, sizeof(prefix) / sizeof(*prefix));
+}
+
 int preview_workspace(const char *directory, struct selection *files) {
 	return scan_workspace(directory, NULL, files);
 }
