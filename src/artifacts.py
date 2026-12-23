@@ -83,7 +83,7 @@ def artifact_stamp(st):
 
 class InstalledOutputs:
 	"""Only replace files the client installed and the user left untouched."""
-	def __init__(self, key, inputs, automatic, selected):
+	def __init__(self, key, inputs, selected):
 		self.path = Path.home() / '.distx' / 'outputs' / key
 		self.stamps = {}
 		for name, expected in load_outputs(self.path).items():
@@ -95,9 +95,9 @@ class InstalledOutputs:
 				continue
 			if list(current) == expected:
 				self.stamps[name] = current
-			# A local edit must not become a build input or a verified output.
-			if automatic or name in self.stamps:
-				inputs.pop(name, None)
+			# A local edit revokes permission to replace the file. Only a
+			# tracked or explicitly included path becomes an input again.
+			inputs.pop(name, None)
 		self.inputs = inputs
 
 	@contextmanager

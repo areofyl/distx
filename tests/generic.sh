@@ -131,3 +131,12 @@ printf newer > input
 duplicates "$@"
 test "$(grep -c 'Deduplicated' "$tmp/log")" -eq 2
 test "$(grep -c 'Retrieved .* ([1-9]' "$tmp/log")" -eq 1
+
+# Editing an installed product must not upload it when switching commands.
+printf personal > out/a
+"$distx" sync --dry-run "$@" . > "$tmp/preview"
+if grep -q '  out/a$' "$tmp/preview"; then exit 1; fi
+"$distx" run "$@" --host example --sync cat out/a </dev/null > "$tmp/result"
+(printf '\000asm'; cat input) | cmp - "$tmp/result"
+"$distx" run "$@" --host example --include out/a cat out/a </dev/null > "$tmp/result"
+cmp out/a "$tmp/result"

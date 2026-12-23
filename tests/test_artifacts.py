@@ -18,7 +18,7 @@ class Publication(unittest.TestCase):
 		self.addCleanup(env.stop)
 
 	def records(self):
-		return InstalledOutputs('example', {}, True, set())
+		return InstalledOutputs('example', {}, set())
 
 	def test_overlapping_builds(self):
 		first, second = self.records(), self.records()

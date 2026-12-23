@@ -77,7 +77,7 @@ def workspace(manifest, host, flags, output, command, receiver, worker=None, cli
 	key = workspace_key()
 	# Previously returned binaries in the project root must not be uploaded
 	# as sources on the next sync, even when the caller switches commands.
-	installed = InstalledOutputs(key, files, automatic, inputs)
+	installed = InstalledOutputs(key, files, inputs)
 	if not automatic:
 		installed = None
 	compress = compression_mode('zstd') if os.environ.get('DISTX_COMPRESS') != '0' else None
@@ -257,7 +257,7 @@ def main(receiver):
 		if sys.argv[1] == '--preview':
 			os.chdir(sys.argv[2])
 			files, _, selected = read_manifest(0)
-			InstalledOutputs(workspace_key(), files, False, selected)
+			InstalledOutputs(workspace_key(), files, selected)
 			for name, info in files.items():
 				print(info[0], name, sep='  ')
 			return
