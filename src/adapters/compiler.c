@@ -181,6 +181,36 @@ static char worker_profile[] =
 	"cleanup();\n"
 	"printf 'DXT:%020d', (now() - $start) * 1000000;\n";
 
+static int publish_object(const char *temp, const char *target, const struct stat *prior) {
+	if (!prior) {
+		/* A new destination must still be absent at publication time. */
+		if (link(temp, target) == 0) {
+			if (unlink(temp) < 0)
+				perror(temp);
+			return 0;
+		}
+		if (errno != EEXIST) {
+			perror(target);
+			return 1;
+		}
+	} else {
+		struct stat current;
+		if (lstat(target, &current) == 0 && current.st_dev == prior->st_dev &&
+				current.st_ino == prior->st_ino && current.st_size == prior->st_size &&
+				current.st_ctim.tv_sec == prior->st_ctim.tv_sec &&
+				current.st_ctim.tv_nsec == prior->st_ctim.tv_nsec &&
+				current.st_mtim.tv_sec == prior->st_mtim.tv_sec &&
+				current.st_mtim.tv_nsec == prior->st_mtim.tv_nsec) {
+			if (rename(temp, target) == 0)
+				return 0;
+			perror(target);
+			return 1;
+		}
+	}
+	fprintf(stderr, "distx: local output changed during compilation: %s\n", target);
+	return 1;
+}
+
 static int compile_remote(char *host, char *args[], int count, const struct command_plan *plan) {
 	int src = plan->input;
 	int dst = plan->output;
@@ -203,13 +233,14 @@ static int compile_remote(char *host, char *args[], int count, const struct comm
 	int status = 1;
 	FILE *preprocessed = NULL;
 	char *compiler = getenv("DISTX_REMOTE_CC");
-	struct stat in, out;
+	struct stat in, out, prior;
 	if (fstat(input, &in) < 0) {
 		perror(source);
 		goto done;
 	}
-	if (lstat(target, &out) == 0) {
-		if (!S_ISREG(out.st_mode) || (in.st_dev == out.st_dev && in.st_ino == out.st_ino)) {
+	bool exists = lstat(target, &prior) == 0;
+	if (exists) {
+		if (!S_ISREG(prior.st_mode) || (in.st_dev == prior.st_dev && in.st_ino == prior.st_ino)) {
 			fprintf(stderr, "Refusing to overwrite %s\n", target);
 			goto done;
 		}
@@ -288,10 +319,8 @@ static int compile_remote(char *host, char *args[], int count, const struct comm
 		perror(temp);
 		status = 1;
 	}
-	if (!status && rename(temp, target) < 0) {
-		perror(target);
-		status = 1;
-	}
+	if (!status)
+		status = publish_object(temp, target, exists ? &prior : NULL);
 	if (status)
 		unlink(temp);
 done:

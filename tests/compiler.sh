@@ -13,6 +13,9 @@ cat > drivers/ssh <<'EOF'
 set -eu
 test "$1" = -T && test "$2" = -- && test "$3" = worker || exit 1
 export PATH="$HOME/drivers:$ORIGINAL_PATH" WORKER=1
+if test -e "$HOME/concurrent"; then
+	mv "$HOME/concurrent" "$HOME/race.o"
+fi
 exec sh -c "$4"
 EOF
 cat > drivers/driver <<'EOF'
@@ -51,6 +54,18 @@ grep -q "^1 $target-cc -c source.i " log
 "$distx" run --adapters "$tmp/drivers/$driver" -c 'with space.c' -o adapter.o
 test -s adapter.o
 test -s explicit.o
+
+# Neither an existing output nor a newly created one may be silently replaced
+# when another job publishes to the same path during the remote compile.
+for version in first second; do
+	echo "$version" > concurrent
+	if "$distx" compiler "$driver" -c 'with space.c' -o race.o 2>err; then exit 1; fi
+	test "$(cat race.o)" = "$version"
+	grep -q 'output changed during compilation' err
+done
+"$distx" compiler "$driver" -c 'with space.c' -o race.o
+"$tmp/aliases/$driver" race.o -o race
+./race
 
 # Local-only invocations must stay local even under a forced remote host.
 export DISTX_HOST=worker
