@@ -151,3 +151,14 @@ for attempt in 1 2; do
 	if "$distx" run "$@" --sync --host example true </dev/null 2>"$tmp/log"; then exit 1; fi
 	grep -q 'input changed type on worker: source' "$tmp/log"
 done
+
+# Only a job-count change should keep the same product history.
+mkdir "$tmp/history"
+cd "$tmp/history"
+printf 'tool:\n\tprintf ok > tool && chmod +x tool\nother:\n\t@true\n' > Makefile
+"$distx" build "$@" --host example make -j2 </dev/null 2>"$tmp/log"
+mv tool "$tmp/original-tool"
+"$distx" build "$@" --host example make -j4 other </dev/null 2>"$tmp/log"
+test ! -e tool
+"$distx" build "$@" --host example make -j4 </dev/null 2>"$tmp/log"
+cmp tool "$tmp/original-tool"

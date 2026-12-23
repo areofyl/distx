@@ -2,6 +2,7 @@
 from collections import Counter
 from contextlib import ExitStack
 import hashlib
+import re
 import selectors
 import subprocess
 import json
@@ -63,6 +64,19 @@ def remember_signatures(outputs):
 				del signature_cache[next(iter(signature_cache))]
 	if previous != signature_cache.keys():
 		return list(signature_cache)
+
+def product_key(command, generic):
+	# Parallelism changes should not strand products on no-op builds.
+	# Only fold a leading numeric jobs option. Never rewrite the executed
+	# command, arguments to a nested program, or the command-reuse key.
+	args = command.copy()
+	if len(args) > 1 and re.fullmatch(r'(-j|--jobs=)[1-9][0-9]*', args[1]):
+		args[1] = None
+	elif (len(args) > 2 and args[1] in ('-j', '--jobs') and
+			re.fullmatch(r'[1-9][0-9]*', args[2])):
+		args[1:3] = [None]
+	identity = [None, args] if generic else args
+	return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
 
 def request(line, stack):
 	global manifest_cache, last_result
@@ -182,9 +196,7 @@ def request(line, stack):
 		candidates = load_outputs(hints) or []
 	if automatic or discover:
 		# A cached adapter hint must not select products for a generic request.
-		identity = [None, command] if generic else command
-		command_key = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
-		history = project / 'products' / command_key
+		history = project / 'products' / product_key(command, generic)
 		selected = load_outputs(history)
 		if automatic:
 			candidates = sorted(selected)
