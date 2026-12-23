@@ -81,6 +81,8 @@ int main(int argc, char *argv[]) {
 #endif
 			"  --tracked      Only send files in the Git index, using their working copies\n"
 			"  --include PATH Only send named files or trees, including generated inputs (repeatable)\n"
+			"  --inputs-from FILE  Sync exact project-relative files, one per line, instead of --include\n"
+			"                 Missing or excluded entries fail the scan. Refresh after dependency changes.\n"
 			"  --exclude PATH Omit a file or tree, even if tracked or included (repeatable)\n"
 			"                 Filters imply sync. Use relative paths. Git ignores and private exclusions still apply.\n"
 			"  --report-only  With build, list regular file changes without downloading anything\n"
@@ -163,7 +165,14 @@ int main(int argc, char *argv[]) {
 		if (!strcmp(argv[i], "--tracked")) {
 			files.tracked_only = true;
 			i++;
+		} else if (!strcmp(argv[i], "--inputs-from")) {
+			if (i + 1 == argc || files.inputs_from || files.limited || !*argv[i + 1])
+				return usage(argv[0]);
+			files.inputs_from = argv[i + 1];
+			i += 2;
 		} else if (!strcmp(argv[i], "--include") || !strcmp(argv[i], "--exclude")) {
+			if (files.inputs_from && !strcmp(argv[i], "--include"))
+				return usage(argv[0]);
 			if (i + 1 == argc || select_path(&files, argv[i+1], !strcmp(argv[i], "--exclude")))
 				return usage(argv[0]);
 			i += 2;
@@ -227,7 +236,7 @@ int main(int argc, char *argv[]) {
 		free(files.rules);
 		return status;
 	}
-	bool filtered = files.count || files.tracked_only || files.output_count;
+	bool filtered = files.count || files.inputs_from || files.tracked_only || files.output_count;
 	if (i == argc || (filtered && sync == SYNC_OFF))
 		return usage(argv[0]);
 

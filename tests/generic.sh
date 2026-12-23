@@ -43,6 +43,34 @@ SH
 chmod +x "$tmp/bin/cargo"
 export DISTX_REMOTE_CARGO=/must/not/be/used
 touch omitted
+(
+	mkdir "$tmp/list project"
+	cd "$tmp/list project"
+	git init -q
+	mkdir sub sub.x
+	printf 'ignored\n' > .gitignore
+	touch ignored .env sub.x/other
+	printf right > 'sub/a file'
+	printf value > extra
+	ln -s extra link
+	list=$tmp/inputs
+	printf 'sub/a file\nextra\nsub/a file' > "$list"
+	"$distx" sync --dry-run --inputs-from "$list" . > "$tmp/subset"
+	test "$(wc -l < "$tmp/subset")" -eq 2
+	"$distx" run --host example --inputs-from "$list" sh -ec \
+		'test ! -e sub.x/other; cat "sub/a file" extra' </dev/null > "$tmp/value"
+	test "$(cat "$tmp/value")" = rightvalue
+	for bad in '' ignored .env link sub missing ../value /etc/passwd; do
+		printf '%s\n' "$bad" > "$list"
+		if "$distx" sync --dry-run --inputs-from "$list" . 2>"$tmp/log"; then exit 1; fi
+	done
+	printf 'extra\000ignored\n' > "$list"
+	if "$distx" sync --dry-run --inputs-from "$list" . 2>"$tmp/log"; then exit 1; fi
+	printf 'extra\n' > "$list"
+	for flags in '--tracked' '--exclude extra' '--include sub'; do
+		if "$distx" sync --dry-run --inputs-from "$list" $flags . 2>"$tmp/log"; then exit 1; fi
+	done
+)
 if [ "$1" = 0 ]; then
 	"$distx" --help | grep -q 'Generic-only build'
 	if LC_ALL=C grep -aEq 'DISTX_REMOTE_(CC|CARGO)|json-render-diagnostics|node_modules' "$distx"; then

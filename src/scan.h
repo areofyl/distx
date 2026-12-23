@@ -13,6 +13,7 @@ struct path_rule {
 enum output_mode { OUTPUT_EXPLICIT, OUTPUT_REUSE, OUTPUT_REPORT, OUTPUT_AUTO };
 
 struct selection {
+	const char *inputs_from;
 	struct path_rule *rules;
 	size_t count;
 	const char **outputs;

@@ -20,9 +20,13 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-struct index_paths {
+struct names {
 	char **names;
 	size_t count;
+};
+
+struct index_paths {
+	struct names git, inputs;
 	struct selection *files;
 };
 
@@ -76,7 +80,7 @@ static int compare_names(const void *a, const void *b) {
 }
 
 /* Look up an exact file or the first tracked child of a directory. */
-static bool tracked(const struct index_paths *index, const char *name, bool directory) {
+static bool contains(const struct names *index, const char *name, bool directory) {
 	char prefix[PATH_MAX + 1];
 	if (directory) {
 		snprintf(prefix, sizeof(prefix), "%s/", name);
@@ -120,7 +124,7 @@ static void skipped(const struct selection *files, const char *name, const char 
 
 static int hash_file(const char *path, const char *relative, FILE *manifest, bool *first,
 		const struct index_paths *index) {
-	bool input = index->files->limited || tracked(index, relative, false);
+	bool input = index->inputs.count || index->files->limited || contains(&index->git, relative, false);
 	int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
 	if (fd < 0) {
 		perror(path);
@@ -250,6 +254,8 @@ static int scan_directory(char path[PATH_MAX], size_t prefix, FILE *paths,
 		}
 		bool directory = S_ISDIR(st.st_mode);
 		struct selection *files = index->files;
+		if (index->inputs.count && !contains(&index->inputs, path + prefix, directory))
+			continue;
 		if (!selected(files, path + prefix, directory, false)) {
 			skipped(files, path + prefix, "path filter");
 			continue;
@@ -259,8 +265,8 @@ static int scan_directory(char path[PATH_MAX], size_t prefix, FILE *paths,
 			continue;
 		}
 		bool skip = generated || (!files->generic && tools.generated && tools.generated(name, directory));
-		if ((files->tracked_only || (skip && !files->limited)) &&
-				!tracked(index, path + prefix, directory)) {
+		if ((files->tracked_only || (skip && !files->limited && !index->inputs.count)) &&
+				!contains(&index->git, path + prefix, directory)) {
 			skipped(files, path + prefix, files->tracked_only ? "untracked" :
 				"assumed generated, use --include to select it");
 			continue;
@@ -338,17 +344,33 @@ static int git_paths(const char *directory, FILE *paths, FILE *result, bool list
 	return fseek(result, 0, SEEK_SET);
 }
 
-static int load_index(FILE *stream, struct index_paths *index) {
+static void free_names(struct names *index) {
+	for (size_t i = 0; i < index->count; i++)
+		free(index->names[i]);
+	free(index->names);
+}
+
+static int load_index(FILE *stream, struct names *index, int delimiter) {
 	size_t allocated = 0;
 	for (;;) {
 		char *name = NULL;
 		size_t capacity = 0;
-		ssize_t n = getdelim(&name, &capacity, 0, stream);
-		if (n < 1 || name[n - 1]) {
+		ssize_t n = getdelim(&name, &capacity, delimiter, stream);
+		if (n < 1) {
 			free(name);
-			if (n >= 0 || !feof(stream))
+			if (!feof(stream) || ferror(stream))
 				return -1;
 			break;
+		}
+		if (name[n - 1] == delimiter)
+			name[--n] = 0;
+		else if (!delimiter) {
+			free(name);
+			return -1;
+		}
+		if (!n || memchr(name, 0, n)) {
+			free(name);
+			return -1;
 		}
 		if (index->count == allocated) {
 			allocated = allocated ? allocated * 2 : 128;
@@ -363,6 +385,32 @@ static int load_index(FILE *stream, struct index_paths *index) {
 	}
 	if (index->count)
 		qsort(index->names, index->count, sizeof(*index->names), compare_names);
+	return 0;
+}
+
+/* Lists select only files found by the normal traversal. Never open a path
+ * supplied by a trace directly, or treat a replacement directory as a tree. */
+static int load_inputs(const char *path, struct names *inputs) {
+	FILE *stream = fopen(path, "r");
+	if (!stream) {
+		perror(path);
+		return -1;
+	}
+	int status = load_index(stream, inputs, '\n');
+	fclose(stream);
+	if (status || !inputs->count) {
+		fprintf(stderr, "distx: invalid or empty input list: %s\n", path);
+		return -1;
+	}
+	size_t unique = 0;
+	for (size_t i = 0; i < inputs->count; i++) {
+		char *name = inputs->names[i];
+		if (unique && !strcmp(inputs->names[unique - 1], name))
+			free(name);
+		else
+			inputs->names[unique++] = name;
+	}
+	inputs->count = unique;
 	return 0;
 }
 
@@ -384,6 +432,7 @@ static int hash_inputs(const char *directory, FILE *paths, FILE *ignored, FILE *
 	size_t capacity = 0, skip_capacity = 0;
 	ssize_t next = getdelim(&skip, &skip_capacity, 0, ignored);
 	ssize_t length;
+	size_t matched = 0;
 	int status = 1;
 	bool first = true;
 	fputc('{', manifest);
@@ -401,6 +450,12 @@ static int hash_inputs(const char *directory, FILE *paths, FILE *ignored, FILE *
 		selected(index->files, name, false, true);
 		if (hash_file(path, name, manifest, &first, index))
 			goto done;
+		matched++;
+	}
+	if (index->inputs.count && matched != index->inputs.count) {
+		fprintf(stderr, "distx: %zu missing or ineligible files in %s\n",
+			index->inputs.count - matched, index->files->inputs_from);
+		goto done;
 	}
 	for (size_t i = 0; i < index->files->count; i++) {
 		struct path_rule *rule = &index->files->rules[i];
@@ -440,13 +495,15 @@ int scan_workspace(const char *directory, FILE *manifest, struct selection *file
 		perror("workspace paths");
 		goto done;
 	}
+	if (files->inputs_from && load_inputs(files->inputs_from, &index.inputs))
+		goto done;
 	int git = in_worktree(directory);
 	if (files->tracked_only && !git) {
 		fprintf(stderr, "distx: --tracked requires a Git worktree\n");
 		goto done;
 	}
 	if (git < 0 || (git && (git_paths(directory, paths, ignored, true) ||
-			load_index(ignored, &index) || ftruncate(fileno(ignored), 0) || fseek(ignored, 0, SEEK_SET)))) {
+			load_index(ignored, &index.git, 0) || ftruncate(fileno(ignored), 0) || fseek(ignored, 0, SEEK_SET)))) {
 		fprintf(stderr, "distx: cannot check ignored files or read the Git index\n");
 		goto done;
 	}
@@ -462,9 +519,8 @@ int scan_workspace(const char *directory, FILE *manifest, struct selection *file
 		status = 1;
 	}
 done:
-	for (size_t i = 0; i < index.count; i++)
-		free(index.names[i]);
-	free(index.names);
+	free_names(&index.git);
+	free_names(&index.inputs);
 	if (ignored)
 		fclose(ignored);
 	if (paths)
