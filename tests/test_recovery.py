@@ -26,21 +26,30 @@ def ssh():
 	fault = os.environ['FAULT']
 	if not fault:
 		os.execvp(command[0], command)
+	if fault in ('download', 'drop-build'):
+		# Relay the upload plan and READY before cutting the response.
+		with subprocess.Popen(command, stdout=subprocess.PIPE) as worker:
+			for _ in range(2):
+				sys.stdout.buffer.write(worker.stdout.readline())
+				sys.stdout.buffer.flush()
+			if fault == 'download':
+				# One complete file and a partial sibling must both be discarded.
+				data = worker.stdout.read(160 * 1024)
+				assert len(data) == 160 * 1024
+				assert b'["file", "first",' in data and b'["file", "result",' in data
+				sys.stdout.buffer.write(data)
+				sys.stdout.buffer.flush()
+			else:
+				wait_for(Path('running').exists)
+			worker.stdout.close()
+			assert worker.wait(timeout=10) != 0
+			Path('interrupted').touch()
+		return 255
 	if fault == 'kill-build':
 		with subprocess.Popen(command) as worker:
 			wait_for(Path('running').exists)
 			worker.kill()
 			worker.wait(timeout=10)
-			Path('interrupted').touch()
-		return 255
-	if fault == 'drop-build':
-		with subprocess.Popen(command, stdout=subprocess.PIPE) as worker:
-			for _ in range(2):
-				sys.stdout.buffer.write(worker.stdout.readline())
-				sys.stdout.buffer.flush()
-			wait_for(Path('running').exists)
-			worker.stdout.close()
-			assert worker.wait(timeout=10) != 0
 			Path('interrupted').touch()
 		return 255
 	# Relay the request and local output list, then cut a later input block.
@@ -83,9 +92,9 @@ class Recovery(unittest.TestCase):
 		self.output = self.project / 'result'
 		self.source.write_bytes(b'original')
 
-	def build(self, fault='', command=('cp', 'input', 'result')):
+	def build(self, fault='', command=('cp', 'input', 'result'), options=()):
 		result = subprocess.run([DISTX, 'build', '--host', 'test-host', '--output', 'result',
-			*command], cwd=self.project, env=dict(self.env, FAULT=fault),
+			*options, *command], cwd=self.project, env=dict(self.env, FAULT=fault),
 			stdin=subprocess.DEVNULL, capture_output=True, timeout=20)
 		if fault:
 			self.assertNotEqual(result.returncode, 0)
@@ -93,6 +102,7 @@ class Recovery(unittest.TestCase):
 		else:
 			self.assertEqual(result.returncode, 0, result.stderr)
 			self.assertEqual(self.output.read_bytes(), self.source.read_bytes())
+		return result
 
 	def workspace(self):
 		project, = (self.worker / '.distx/workspaces').glob('?' * 64)
@@ -156,6 +166,22 @@ Path('result').write_bytes(b'late')
 
 	def test_disconnect_during_quiet_build(self):
 		self.interrupted_build('drop-build')
+
+	def test_download_disconnect(self):
+		command = ['sh', '-ec', 'head -c 8192 input > first; cp input result']
+		options = ['--output', 'first']
+		first = self.project / 'first'
+		self.build('', command, options)
+		self.source.write_bytes(os.urandom(1024 * 1024))
+		self.env['DISTX_COMPRESS'] = '1'
+		result = self.build('download', command, options)
+		self.assertIn(b'truncated transfer', result.stderr)
+		self.assertEqual(set(self.project.iterdir()), {first, self.output, self.source})
+		self.assertEqual(first.read_bytes(), b'original')
+		self.assertEqual(self.output.read_bytes(), b'original')
+		self.workspace()
+		self.build('', command, options)
+		self.assertEqual(first.read_bytes(), self.source.read_bytes()[:8192])
 
 if __name__ == '__main__' and sys.argv[1:2] == ['ssh']:
 	sys.exit(ssh())
