@@ -276,8 +276,12 @@ def main(receiver):
 			files = read_local(0)
 			_, selected = prepare_inputs(files, preview=True)
 			InstalledOutputs(workspace_key(), files, selected)
-			for name, info in files.items():
-				print(info[0], name, sep='  ')
+			if sys.argv[3:] == ['--print0']:
+				for name in files:
+					sys.stdout.buffer.write(os.fsencode(name) + b'\0')
+			else:
+				for name, info in files.items():
+					print(info[0], name, sep='  ')
 			return
 		if sys.argv[1] == '--storage':
 			def invoke(host, request):

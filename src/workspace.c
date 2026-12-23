@@ -178,7 +178,7 @@ int manage_workspaces(char *args[]) {
 	return run_helper(args, prefix, sizeof(prefix) / sizeof(*prefix));
 }
 
-int preview_workspace(const char *directory, struct selection *files) {
+int preview_workspace(const char *directory, struct selection *files, bool print0) {
 	FILE *manifest = tmpfile();
 	if (!manifest) {
 		perror("workspace preview");
@@ -186,7 +186,8 @@ int preview_workspace(const char *directory, struct selection *files) {
 	}
 	int status = scan_workspace(directory, manifest, files);
 	if (!status && !fseek(manifest, 0, SEEK_SET)) {
-		char *args[] = {"python3", "-I", "-c", sync_helper, "--preview", (char *)directory, NULL};
+		char *args[] = {"python3", "-I", "-c", sync_helper, "--preview", (char *)directory,
+			print0 ? "--print0" : NULL, NULL};
 		status = run_stage("Workspace preview", args, fileno(manifest), STDOUT_FILENO);
 	} else {
 		status = 1;

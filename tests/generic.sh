@@ -57,6 +57,18 @@ touch omitted
 	printf 'sub/a file\nextra\nsub/a file' > "$list"
 	"$distx" sync --dry-run --inputs-from "$list" . > "$tmp/subset"
 	test "$(wc -l < "$tmp/subset")" -eq 2
+	"$distx" sync --dry-run --print0 --inputs-from "$list" . > "$tmp/names"
+	printf 'extra\0sub/a file\0' > "$tmp/expected"
+	cmp "$tmp/expected" "$tmp/names"
+	(
+		mkdir "$tmp/unusual"
+		cd "$tmp/unusual"
+		name=$(printf 'two\nlines')
+		touch "$name" .env
+		"$distx" sync --dry-run --print0 . > "$tmp/names"
+		printf '%s\0' "$name" > "$tmp/expected"
+		cmp "$tmp/expected" "$tmp/names"
+	)
 	"$distx" run --host example --inputs-from "$list" sh -ec \
 		'test ! -e sub.x/other; cat "sub/a file" extra' </dev/null > "$tmp/value"
 	test "$(cat "$tmp/value")" = rightvalue

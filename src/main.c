@@ -28,7 +28,7 @@ static int usage(const char *program) {
 	fprintf(stderr, "       %s connect|disconnect <host>\n", program);
 	fprintf(stderr, "       %s exec <host> <command> [args...]\n", program);
 	fprintf(stderr, "       %s ping <host> [-c count]\n", program);
-	fprintf(stderr, "       %s sync --dry-run " MODE_OPTIONS " [--verbose] [filters] <directory>\n", program);
+	fprintf(stderr, "       %s sync --dry-run [--print0] " MODE_OPTIONS " [--verbose] [filters] <directory>\n", program);
 	fprintf(stderr, "       %s workspace list|remove|prune|limit <host> [options]\n", program);
 	fprintf(stderr, "       %s worker\n", program);
 	return 1;
@@ -47,7 +47,7 @@ int main(int argc, char *argv[]) {
 			"       distx connect|disconnect <host>\n"
 			"       distx exec <host> <command> [args...]\n"
 			"       distx ping <host> [-c count]\n"
-			"       distx sync --dry-run " MODE_OPTIONS " [--verbose] [filters] <directory>\n"
+			"       distx sync --dry-run [--print0] " MODE_OPTIONS " [--verbose] [filters] <directory>\n"
 #ifdef __linux__
 			"       distx record-inputs <new-list> <local-command> [args...]\n"
 #endif
@@ -86,6 +86,7 @@ int main(int argc, char *argv[]) {
 #if DISTX_ADAPTERS
 			"  --adapters     Enable tool-specific syncing, compiler handling and output detection.\n"
 #endif
+			"  --print0       List only NUL-separated paths in a sync preview\n"
 			"  --tracked      Only send files in the Git index, using their working copies\n"
 			"  --include PATH Only send named files or trees, including generated inputs (repeatable)\n"
 			"  --inputs-from FILE  Sync exact project-relative files, one per line, instead of --include\n"
@@ -163,6 +164,7 @@ int main(int argc, char *argv[]) {
 	}
 
 	bool preview = argc >= 4 && !strcmp(argv[1], "sync") && !strcmp(argv[2], "--dry-run");
+	bool print0 = false;
 	bool build = argc >= 3 && !strcmp(argv[1], "build");
 	if (argc < 3 || (!preview && !build && strcmp(argv[1], "run") != 0))
 		return usage(argv[0]);
@@ -173,7 +175,10 @@ int main(int argc, char *argv[]) {
 	struct selection files = {.mode = build ? OUTPUT_AUTO : OUTPUT_EXPLICIT};
 	int i = preview ? 3 : 2;
 	while (i < argc) {
-		if (!strcmp(argv[i], "--tracked")) {
+		if (preview && !strcmp(argv[i], "--print0")) {
+			print0 = true;
+			i++;
+		} else if (!strcmp(argv[i], "--tracked")) {
 			files.tracked_only = true;
 			i++;
 		} else if (!strcmp(argv[i], "--inputs-from")) {
@@ -243,7 +248,7 @@ int main(int argc, char *argv[]) {
 	}
 	files.generic = mode != ADAPTER_MODE;
 	if (preview) {
-		int status = i + 1 == argc ? preview_workspace(argv[i], &files) : usage(argv[0]);
+		int status = i + 1 == argc ? preview_workspace(argv[i], &files, print0) : usage(argv[0]);
 		free(files.rules);
 		return status;
 	}
