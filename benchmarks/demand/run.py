@@ -1,11 +1,13 @@
 """Measure synchronous file misses over a single distx connection.
 
 Run from the project root. Only use with trusted commands in disposable tests.
-The probe covers selected dynamic libc calls, not a complete filesystem.
+Static programs and unhooked calls can miss inputs and still exit successfully.
+Use --result with --expect-sha256 to compare against a known-good build.
 """
 import argparse
 import json
 import os
+import re
 from pathlib import Path
 import stat
 import subprocess
@@ -88,6 +90,8 @@ def run(args):
 		seed_files=len(seed), seed_bytes=initial, probes=probes, requests=requests, fetched=len(fetched),
 		fetched_bytes=sent, scan_s=round(scanned-start, 4), command_s=elapsed,
 		total_s=round(monotonic()-start, 4), sha256=digest)))
+	if not status and args.expect_sha256 and digest != args.expect_sha256.lower():
+		sys.exit('demand: command succeeded but output differs from the reference')
 	return status if status >= 0 else 128 - status
 
 if __name__ == '__main__':
@@ -95,10 +99,14 @@ if __name__ == '__main__':
 	parser.add_argument('--host', required=True)
 	parser.add_argument('--seed', type=Path, help='optional list of inputs to send up front')
 	parser.add_argument('--result', help='report the SHA-256 of this worker output')
+	parser.add_argument('--expect-sha256', help='fail on a different result hash')
 	parser.add_argument('--directories', action='store_true', help='fetch direct children on directory listing')
 	parser.add_argument('--verbose', action='store_true')
 	parser.add_argument('command', nargs='+')
+	args = parser.parse_args()
+	if args.expect_sha256 is not None and (not args.result or not re.fullmatch('[a-fA-F0-9]{64}', args.expect_sha256)):
+		parser.error('--expect-sha256 requires --result and a 64-digit hexadecimal hash')
 	try:
-		sys.exit(run(parser.parse_args()))
+		sys.exit(run(args))
 	except (OSError, ValueError, RuntimeError) as error:
 		sys.exit('demand: ' + str(error))

@@ -15,13 +15,13 @@ echo unused > unused
 echo excluded > .env
 printf 'Makefile\nmain.c\n' > "$tmp/seed"
 
+expected=084c799cd551dd1d8d5c5f9a5d593b2e931f5e36122ee5c793c1d08a19839cc0
 probe() {
-	python3 -B "$run" --host "$host" --result result "$@" > "$tmp/log"
+	python3 -B "$run" --host "$host" --result result --expect-sha256 "$expected" "$@" > "$tmp/log"
 	cat "$tmp/log"
 	python3 -c 'import json, sys
 r = json.load(sys.stdin)
-assert r["eligible"] == 4 and r["status"] == 0
-assert r["sha256"] == "084c799cd551dd1d8d5c5f9a5d593b2e931f5e36122ee5c793c1d08a19839cc0"' < "$tmp/log"
+assert r["eligible"] == 4 and r["status"] == 0' < "$tmp/log"
 }
 
 probe -- "$make" -f Makefile result
@@ -34,3 +34,10 @@ if python3 -B "$run" --host "$host" -- cc -x c -E .env; then
 fi
 probe --directories -- "$make" result
 grep -q '"fetched": 4,' "$tmp/log"
+
+# A zero exit code is insufficient evidence that every input was visible.
+if python3 -B "$run" --host "$host" --result result --expect-sha256 "$expected" \
+		-- sh -c 'echo wrong >result' 2>"$tmp/error"; then
+	exit 1
+fi
+grep -q 'output differs from the reference' "$tmp/error"
