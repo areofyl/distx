@@ -1,7 +1,10 @@
 """Run one workspace command and track its explicit or discovered products."""
 import hashlib
 import json
-import selectors
+import os
+import select
+import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -36,29 +39,56 @@ def relay(data, kind='stdout'):
 	sys.stdout.buffer.write(data)
 	sys.stdout.buffer.flush()
 
-def execute(command, root, command_input, parse, artifacts, profile):
+def relay_command(child, parent, root, parse, artifacts):
+	streams = {child.stdout.fileno(): child.stdout, child.stderr.fileno(): child.stderr}
+	events = select.poll()
+	for fd in streams:
+		events.register(fd, select.POLLIN)
+	events.register(parent, select.POLLIN)
+	# A closed SSH output pipe also cancels a quiet command. Stdin EOF is
+	# normal for builds without redirected input.
+	events.register(sys.stdout, 0)
+	partial = b''
+	while streams:
+		for fd, _ in events.poll():
+			if fd not in streams:
+				raise BrokenPipeError('workspace connection closed')
+			stream = streams[fd]
+			data = stream.read1(65536)
+			if not data:
+				events.unregister(fd)
+				del streams[fd]
+			elif parse and stream is child.stdout:
+				lines = (partial + data).split(b'\n')
+				partial = lines.pop()
+				for row in lines:
+					parse(row + b'\n', root, artifacts, relay)
+			else:
+				relay(data, 'stdout' if stream is child.stdout else 'stderr')
+	if partial:
+		parse(partial, root, artifacts, relay)
+	# Commands can close both descriptors long before exiting.
+	while True:
+		try:
+			return child.wait(timeout=0.1)
+		except subprocess.TimeoutExpired:
+			if events.poll(0):
+				raise BrokenPipeError('workspace connection closed')
+
+def execute(command, root, command_input, parse, artifacts, profile, parent):
 	if profile:
 		start = perf_counter()
 	with subprocess.Popen(command, cwd=root, stdin=command_input, stdout=subprocess.PIPE,
-			stderr=subprocess.PIPE) as child, selectors.DefaultSelector() as streams:
-		streams.register(child.stdout, selectors.EVENT_READ, 'stdout')
-		streams.register(child.stderr, selectors.EVENT_READ, 'stderr')
-		partial = b''
-		while streams.get_map():
-			for key, _ in streams.select():
-				data = key.fileobj.read1(65536)
-				if not data:
-					streams.unregister(key.fileobj)
-				elif parse and key.data == 'stdout':
-					lines = (partial + data).split(b'\n')
-					partial = lines.pop()
-					for row in lines:
-						parse(row + b'\n', root, artifacts, relay)
-				else:
-					relay(data, key.data)
-		if partial:
-			parse(partial, root, artifacts, relay)
-		status = child.wait()
+			stderr=subprocess.PIPE, start_new_session=True) as child:
+		try:
+			status = relay_command(child, parent, root, parse, artifacts)
+		finally:
+			# Kill only this job's process group, before reaping its leader.
+			if child.returncode is None:
+				try:
+					os.killpg(child.pid, signal.SIGKILL)
+				except ProcessLookupError:
+					pass
 		if profile:
 			print(json.dumps(['command', perf_counter() - start]), flush=True)
 		return status if status >= 0 else 128 - status
@@ -93,21 +123,57 @@ class Build:
 			if record.get('inputs') == request.product_inputs:
 				self.selected = previous
 
-	def run(self, command_input, files):
+	def supervise(self, command_input, parent):
+		# This process retains the workspace lock if the receiver is killed.
+		# Stop the job and quarantine partial targets before a retry can start.
 		request = self.request
-		root = self.tree.root
 		original = {name: stamp(self.tree.destination(name)) for name in request.requested}
-		if self.report_only or self.automatic:
-			before = snapshot(root)
+		status = 1
 		try:
-			status = execute(request.command, root, command_input, self.parse, self.artifacts, request.profile)
-			if not status and self.parse and sorted(self.artifacts) != self.candidates:
-				save_outputs(self.hints, sorted(self.artifacts))
-		except OSError as e:
-			relay((f'distx: {e}\n').encode(), 'stderr')
-			status = 127 if isinstance(e, FileNotFoundError) else 126
-		if status:
-			self.tree.quarantine(original)
+			status = execute(request.command, self.tree.root, command_input, self.parse,
+				self.artifacts, request.profile, parent)
+		except OSError as error:
+			status = 127 if isinstance(error, FileNotFoundError) else 126
+			relay((f'distx: {error}\n').encode(), 'stderr')
+		finally:
+			if status:
+				self.tree.quarantine(original)
+		parent.sendall(json.dumps([status, sorted(self.artifacts)]).encode())
+
+	def run_supervised(self, command_input):
+		# Only the result crosses this socket. EOF in the opposite direction
+		# signals receiver death even when the command writes nothing.
+		supervisor, parent = socket.socketpair()
+		with supervisor, parent:
+			pid = os.fork()
+			if not pid:
+				try:
+					supervisor.close()
+					os.setsid()
+					self.supervise(command_input, parent)
+					os._exit(0)
+				except (SystemExit, Exception) as error:
+					print(f'distx: build supervisor: {error}', file=sys.stderr, flush=True)
+				finally:
+					os._exit(1)
+			parent.close()
+			try:
+				with supervisor.makefile('rb') as reply:
+					data = reply.read()
+			finally:
+				supervisor.close()
+				_, result = os.waitpid(pid, 0)
+		if result:
+			sys.exit('distx: build supervisor failed')
+		return json.loads(data)
+
+	def run(self, command_input, files):
+		if self.report_only or self.automatic:
+			before = snapshot(self.tree.root)
+		status, artifacts = self.run_supervised(command_input)
+		self.artifacts.update(artifacts)
+		if not status and self.parse and artifacts != self.candidates:
+			save_outputs(self.hints, artifacts)
 		if self.report_only or self.automatic:
 			self.discover(files, before, status)
 		return status

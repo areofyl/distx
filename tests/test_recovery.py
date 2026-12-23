@@ -26,6 +26,23 @@ def ssh():
 	fault = os.environ['FAULT']
 	if not fault:
 		os.execvp(command[0], command)
+	if fault == 'kill-build':
+		with subprocess.Popen(command) as worker:
+			wait_for(Path('running').exists)
+			worker.kill()
+			worker.wait(timeout=10)
+			Path('interrupted').touch()
+		return 255
+	if fault == 'drop-build':
+		with subprocess.Popen(command, stdout=subprocess.PIPE) as worker:
+			for _ in range(2):
+				sys.stdout.buffer.write(worker.stdout.readline())
+				sys.stdout.buffer.flush()
+			wait_for(Path('running').exists)
+			worker.stdout.close()
+			assert worker.wait(timeout=10) != 0
+			Path('interrupted').touch()
+		return 255
 	# Relay the request and local output list, then cut a later input block.
 	with subprocess.Popen(command, stdin=subprocess.PIPE) as worker:
 		stream = sys.stdin.buffer
@@ -66,9 +83,9 @@ class Recovery(unittest.TestCase):
 		self.output = self.project / 'result'
 		self.source.write_bytes(b'original')
 
-	def build(self, fault=''):
+	def build(self, fault='', command=('cp', 'input', 'result')):
 		result = subprocess.run([DISTX, 'build', '--host', 'test-host', '--output', 'result',
-			'cp', 'input', 'result'], cwd=self.project, env=dict(self.env, FAULT=fault),
+			*command], cwd=self.project, env=dict(self.env, FAULT=fault),
 			stdin=subprocess.DEVNULL, capture_output=True, timeout=20)
 		if fault:
 			self.assertNotEqual(result.returncode, 0)
@@ -107,6 +124,38 @@ class Recovery(unittest.TestCase):
 
 	def test_worker_killed_during_upload(self):
 		self.interrupted_upload('kill-upload')
+
+	def interrupted_build(self, fault):
+		self.build()
+		self.source.write_bytes(b'replacement')
+		# The interrupted process must stop before it can race the retry.
+		self.build(fault, ['python3', '-c', """
+import fcntl, os, time
+from pathlib import Path
+if os.environ['FAULT'] == 'drop-build':
+	os.close(1)
+	os.close(2)
+	if os.fork():
+		os.wait()
+		os._exit(0)
+lock = (Path.home() / 'active').open('w')
+fcntl.flock(lock, fcntl.LOCK_EX)
+Path('result').write_bytes(b'partial')
+(Path.home() / 'running').touch()
+time.sleep(5)
+Path('result').write_bytes(b'late')
+"""])
+		self.assertEqual(self.output.read_bytes(), b'original')
+		with (self.worker / 'active').open() as lock:
+			fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+		self.assertFalse((self.workspace() / 'tree/result').exists())
+		self.build(command=['sh', '-ec', 'test -f result || cp input result'])
+
+	def test_worker_killed_during_build(self):
+		self.interrupted_build('kill-build')
+
+	def test_disconnect_during_quiet_build(self):
+		self.interrupted_build('drop-build')
 
 if __name__ == '__main__' and sys.argv[1:2] == ['ssh']:
 	sys.exit(ssh())

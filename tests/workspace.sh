@@ -51,6 +51,9 @@ if [ "${1:-}" = --connected ]; then
 #!/bin/sh
 if [ "$HOME" = "$TEST_TMP/client" ] && [ "$1" = -I ]; then
 	echo launch >> "$TEST_TMP/launches"
+elif [ "$HOME" = "$WORKER" ] && [ "$1" = -I ]; then
+	# A per-command supervisor sits between the receiver and each command.
+	export TEST_RECEIVER_PID=$$
 fi
 exec "$TEST_PYTHON" "$@"
 EOF
@@ -93,14 +96,14 @@ if [ "${1:-}" = --connected ]; then
 	rm new
 	remote --sync sh -c 'test ! -e new'
 	grep -q 'Manifest delta: 0 updated, 1 removed' "$tmp/log"
-	remote --sync sh -c 'echo "$PPID"' > "$tmp/pid"
+	remote --sync sh -c 'echo "${TEST_RECEIVER_PID:?}"' > "$tmp/pid"
 	grep -q 'persistent workspace worker' "$tmp/log"
 	status=0
 	remote --sync sh -c 'echo diagnostic >&2; exit 42' || status=$?
 	test "$status" -eq 42
 	grep -q '^diagnostic$' "$tmp/log"
 	"$distx" ping test-host >/dev/null
-	remote --sync sh -c 'echo "$PPID"' > "$tmp/pid2"
+	remote --sync sh -c 'echo "${TEST_RECEIVER_PID:?}"' > "$tmp/pid2"
 	cmp "$tmp/pid" "$tmp/pid2"
 	# Each caller supplies its own project, Git settings and argument boundaries.
 	(
