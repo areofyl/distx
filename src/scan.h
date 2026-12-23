@@ -4,6 +4,15 @@
 #include <stdio.h>
 #include <stdbool.h>
 
+struct names {
+	char **names;
+	size_t count;
+};
+
+size_t name_position(const struct names *index, const char *name);
+int scan_inventory(struct names *names);
+void free_names(struct names *names);
+
 struct path_rule {
 	const char *name;
 	size_t length;

@@ -62,8 +62,8 @@ int main(int argc, char *argv[]) {
 			"             Generic builds use execute bits. Use --output for other files. Requires Python 3.\n"
 			"             Remote builds sync the project first.\n"
 #ifdef __linux__
-			"  record-inputs  Record files opened in this tree during a clean local build (Linux).\n"
-			"                 Review before --inputs-from. Includes other readers and misses stat-only checks.\n"
+			"  record-inputs  Trace file reads and checks during a clean local build (Linux ptrace).\n"
+			"                 Review before --inputs-from. Repeat when dependencies or configuration change.\n"
 #endif
 			"  connect    Reuse SSH workers for workspace builds, exec and ping\n"
 			"  disconnect Close the session after the current command\n"

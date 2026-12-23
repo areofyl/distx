@@ -20,11 +20,6 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-struct names {
-	char **names;
-	size_t count;
-};
-
 struct index_paths {
 	struct names git, inputs;
 	struct selection *files;
@@ -79,13 +74,7 @@ static int compare_names(const void *a, const void *b) {
 	return strcmp(*(const char *const *)a, *(const char *const *)b);
 }
 
-/* Look up an exact file or the first tracked child of a directory. */
-static bool contains(const struct names *index, const char *name, bool directory) {
-	char prefix[PATH_MAX + 1];
-	if (directory) {
-		snprintf(prefix, sizeof(prefix), "%s/", name);
-		name = prefix;
-	}
+size_t name_position(const struct names *index, const char *name) {
 	size_t low = 0, high = index->count;
 	while (low < high) {
 		size_t mid = low + (high - low) / 2;
@@ -94,6 +83,17 @@ static bool contains(const struct names *index, const char *name, bool directory
 		else
 			high = mid;
 	}
+	return low;
+}
+
+/* Look up an exact file or the first tracked child of a directory. */
+static bool contains(const struct names *index, const char *name, bool directory) {
+	char prefix[PATH_MAX + 1];
+	if (directory) {
+		snprintf(prefix, sizeof(prefix), "%s/", name);
+		name = prefix;
+	}
+	size_t low = name_position(index, name);
 	return low < index->count && (directory ? !strncmp(index->names[low], name, strlen(name)) :
 		!strcmp(index->names[low], name));
 }
@@ -344,7 +344,7 @@ static int git_paths(const char *directory, FILE *paths, FILE *result, bool list
 	return fseek(result, 0, SEEK_SET);
 }
 
-static void free_names(struct names *index) {
+void free_names(struct names *index) {
 	for (size_t i = 0; i < index->count; i++)
 		free(index->names[i]);
 	free(index->names);
@@ -535,5 +535,21 @@ done:
 		fclose(ignored);
 	if (paths)
 		fclose(paths);
+	return status;
+}
+
+int scan_inventory(struct names *names) {
+	struct selection files = {.generic = true, .names_only = true};
+	FILE *paths = tmpfile();
+	if (!paths) {
+		perror("input inventory");
+		return 1;
+	}
+	int status = scan_workspace(".", paths, &files);
+	if (!status && (fseek(paths, 0, SEEK_SET) || load_index(paths, names, 0))) {
+		fprintf(stderr, "distx: cannot load input inventory\n");
+		status = 1;
+	}
+	fclose(paths);
 	return status;
 }

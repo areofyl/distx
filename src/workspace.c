@@ -178,36 +178,6 @@ int manage_workspaces(char *args[]) {
 	return run_helper(args, prefix, sizeof(prefix) / sizeof(*prefix));
 }
 
-#ifdef __linux__
-int record_inputs(char *args[]) {
-	static char recorder[] =
-#include "../build/record.inc"
-	;
-	struct selection files = {.generic = true, .names_only = true};
-	FILE *manifest = tmpfile();
-	if (!manifest) {
-		perror("input inventory");
-		return 1;
-	}
-	int status = 1;
-	if (!scan_workspace(".", manifest, &files) && !fseek(manifest, 0, SEEK_SET)) {
-		/* Pass the inventory separately so the command inherits normal stdin. */
-		int fd = dup(fileno(manifest));
-		if (fd < 0) {
-			perror("input inventory");
-		} else {
-			char number[32];
-			snprintf(number, sizeof(number), "%d", fd);
-			char *prefix[] = {"python3", "-I", "-c", recorder, number};
-			status = run_helper(args, prefix, sizeof(prefix) / sizeof(*prefix));
-			close(fd);
-		}
-	}
-	fclose(manifest);
-	return status;
-}
-#endif
-
 int preview_workspace(const char *directory, struct selection *files) {
 	FILE *manifest = tmpfile();
 	if (!manifest) {

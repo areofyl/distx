@@ -77,6 +77,28 @@ touch omitted
 		test "$(cat "$tmp/reads")" = 'sub/a file'
 		"$distx" run --inputs-from "$tmp/reads" --host example sh -ec \
 			'test ! -e extra; test ! -e generated; test -f "sub/a file"' </dev/null
+		# No reads of the inputs. Follow nested commands and relative *at calls.
+		"$distx" record-inputs "$tmp/checks" sh -ec '
+			test -f ignored && test -f .env && test ! -e absent
+			(cd sub && test -f ../extra && test -f "$PWD/../extra") &
+			pid=$!
+			python3 -I -c "import os
+fd = os.open(\"sub\", os.O_DIRECTORY)
+assert os.access(\"a file\", os.R_OK, dir_fd=fd)
+os.stat(\"a file\", dir_fd=fd)"
+			wait "$pid"
+		'
+		printf 'extra\nsub/a file\n' > "$tmp/expected"
+		cmp "$tmp/expected" "$tmp/checks"
+		"$distx" run --inputs-from "$tmp/checks" --host example sh -ec \
+			'test -f extra; test -f "sub/a file"; test ! -e sub.x/other' </dev/null
+		if "$distx" record-inputs "$tmp/killed" sh -c 'test -f extra; kill -TERM $$'; then
+			exit 1
+		else
+			test "$?" -eq 143
+		fi
+		test ! -e "$tmp/killed"
+
 		if "$distx" record-inputs "$tmp/reads" touch clobber; then exit 1; fi
 		test ! -e clobber
 		if "$distx" record-inputs "$tmp/failed" sh -c 'cat extra; exit 42'; then
