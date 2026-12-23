@@ -32,3 +32,16 @@ printf source > "$tmp/input.c"
 unset DISTX_REMOTE_CC DISTX_COMPRESS
 ./distx run --host foo cc -c "$tmp/input.c" -o "$tmp/result.o"
 cmp "$tmp/input.c" "$tmp/result.o"
+
+# An outer local build can launch distx again. Do not block on its own slot.
+XDG_RUNTIME_DIR="$tmp" python3 - <<'PY'
+import os, subprocess
+for slots in (1, 2):
+	env = dict(os.environ, DISTX_HOSTS=f'localhost/{slots}')
+	result = subprocess.run(['./distx', 'run', './distx', 'run', 'true'],
+		env=env, timeout=3, capture_output=True)
+	if slots == 1:
+		assert result.returncode and b'nested job' in result.stderr, result
+	else:
+		assert result.returncode == 0, result
+PY

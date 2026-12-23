@@ -117,8 +117,23 @@ static int gcd(int a, int b) {
 
 enum { HOST_BUSY = -2 };
 
+static int mark_reservation(void) {
+	const char *parents = getenv("DISTX_SLOT_PIDS");
+	if (!parents)
+		parents = ":";
+	size_t size = strlen(parents) + 32;
+	char *list = malloc(size);
+	if (!list)
+		return -1;
+	snprintf(list, size, "%s%ld:", parents, (long)getpid());
+	int status = setenv("DISTX_SLOT_PIDS", list, 1);
+	free(list);
+	return status;
+}
+
 /* Each byte represents one slot. Closing the file releases the reservation. */
-static int reserve_slot(const char *host, int slots) {
+static int reserve_slot(const char *host, int slots, bool *nested) {
+	const char *parents = getenv("DISTX_SLOT_PIDS");
 	int fd = open_state("slots", host);
 	if (fd < 0)
 		return -1;
@@ -131,6 +146,19 @@ static int reserve_slot(const char *host, int slots) {
 			perror("reserve slot");
 			close(fd);
 			return -1;
+		}
+		if (parents && !*nested) {
+			struct flock owner = lock;
+			if (fcntl(fd, F_GETLK, &owner) < 0) {
+				perror("query slot");
+				close(fd);
+				return -1;
+			}
+			if (owner.l_type != F_UNLCK) {
+				char pid[32];
+				snprintf(pid, sizeof(pid), ":%ld:", (long)owner.l_pid);
+				*nested = strstr(parents, pid) != NULL;
+			}
 		}
 	}
 	close(fd);
@@ -208,15 +236,23 @@ static int run_from_hosts(const char *hosts, const struct job *job) {
 	}
 
 	for (;;) {
+		bool nested = false;
 		for (size_t i = 0; i < count; i++) {
 			struct worker *worker = &workers[(start + i) % count];
-			int fd = reserve_slot(worker->host, worker->weight);
+			int fd = reserve_slot(worker->host, worker->weight, &nested);
 			if (fd == HOST_BUSY)
 				continue;
 			if (fd < 0)
 				goto cleanup;
-			status = run_on_host(worker->host, job);
+			if (!strcmp(worker->host, "localhost") && mark_reservation() < 0)
+				perror("distx slot inheritance");
+			else
+				status = run_on_host(worker->host, job);
 			close(fd);
+			goto cleanup;
+		}
+		if (nested) {
+			fprintf(stderr, "distx: nested job cannot wait for a slot held by its parent\n");
 			goto cleanup;
 		}
 		/* All hosts are busy. Retry without holding any reservations. */
