@@ -1,10 +1,9 @@
 """Coordinate workspace requests and keep caches local to one worker session."""
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 import json
-from pathlib import Path
+import shutil
 import subprocess
 import sys
-import tempfile
 from time import perf_counter
 import zlib
 
@@ -15,6 +14,19 @@ from .messages import Reply, parse_request
 from .outputs import matches_result, remember_signatures, send_outputs, snapshot_bases
 from .transfer import compression_mode, read_exact
 from .tree import Manifest, Workspace
+
+@contextmanager
+def staging(project):
+	# Only the workspace lock holder can be receiving inputs. A killed
+	# worker may have left a partial upload here on the previous attempt.
+	path = project / 'incoming'
+	if path.exists():
+		shutil.rmtree(path)
+	path.mkdir(mode=0o700)
+	try:
+		yield path
+	finally:
+		shutil.rmtree(path)
 
 class Session:
 	def __init__(self, source, version):
@@ -50,10 +62,10 @@ class Session:
 		local = request.local_outputs
 		# An inline output map (even an empty one) also promises empty stdin.
 		inline = local is not None
-		with tempfile.TemporaryDirectory(dir=tree.project) as directory:
+		with staging(tree.project) as directory:
 			if request.profile:
 				start = perf_counter()
-			inputs = Inputs(tree.project, Path(directory), files, needed)
+			inputs = Inputs(tree.project, directory, files, needed)
 			if request.profile:
 				timings['lookup'] = perf_counter() - start
 			reply = Reply(uploads=inputs.uploads, removed=len(removed), candidates=build.candidates,
