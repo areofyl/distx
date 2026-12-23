@@ -26,9 +26,9 @@ _Noreturn void exec_workspace_worker(char *host) {
 	_exit(127);
 }
 
-/* Keep local invocation data off the SSH connection. NUL separators preserve
- * empty arguments, whitespace and newlines. Keep the socket open until done. */
-static int connected_workspace(int fd, char *args[], const char *flags) {
+/* Only the persistent helper needs the caller's process context. Keep it
+ * off disk and off the SSH connection. The socket guards output publication. */
+static int connected_workspace(int fd) {
 	extern char **environ;
 	char cwd[PATH_MAX];
 	FILE *request = fdopen(fd, "w");
@@ -42,17 +42,12 @@ static int connected_workspace(int fd, char *args[], const char *flags) {
 	}
 	mode_t mask = umask(0);
 	umask(mask);
-	size_t size = strlen(cwd) + 2;
+	size_t size = strlen(cwd) + 1;
 	for (char **entry = environ; *entry; entry++)
 		size += strlen(*entry) + 1;
-	for (char **arg = args; *arg; arg++)
-		size += strlen(*arg) + 1;
-	fprintf(request, "%u %s %zu\n%s%c", (unsigned)mask, flags, size, cwd, 0);
+	fprintf(request, "%u %zu\n%s%c", (unsigned)mask, size, cwd, 0);
 	for (char **entry = environ; *entry; entry++)
 		fprintf(request, "%s%c", *entry, 0);
-	fputc(0, request);
-	for (; *args; args++)
-		fprintf(request, "%s%c", *args, 0);
 
 	unsigned char status;
 	if (ferror(request) || fflush(request) || read(fd, &status, 1) != 1) {
@@ -79,7 +74,37 @@ static int run_helper(char *args[], char *prefix[], size_t start) {
 	return status;
 }
 
-static int process_workspace(char *host, char *args[], unsigned options, struct selection *files) {
+/* Both helper transports read this same private request descriptor. */
+static int write_request(FILE *stream, char *args[], struct selection *files, unsigned kib) {
+	static const char *const modes[] = {
+		[OUTPUT_EXPLICIT] = "explicit", [OUTPUT_REUSE] = "reuse",
+		[OUTPUT_REPORT] = "report", [OUTPUT_AUTO] = "auto"
+	};
+	fprintf(stream, "{\"mode\":\"%s\",\"generic\":%s,\"verbose\":%s,\"profile\":%s,"
+		"\"kib\":%u,\"command\":[", modes[files->mode], files->generic ? "true" : "false",
+		files->verbose ? "true" : "false", profiling() ? "true" : "false", kib);
+	for (size_t i = 0; args[i]; i++) {
+		if (i)
+			fputc(',', stream);
+		write_json_string(stream, args[i]);
+	}
+	fputs("],\"outputs\":[", stream);
+	for (size_t i = 0; i < files->output_count; i++) {
+		if (i)
+			fputc(',', stream);
+		write_json_string(stream, files->outputs[i]);
+	}
+	fputs("],\"files\":", stream);
+	if (scan_workspace(".", stream, files))
+		return 1;
+	if (fputc('}', stream) == EOF || ferror(stream)) {
+		perror("workspace request");
+		return 1;
+	}
+	return 0;
+}
+
+static int process_workspace(char *host, char *args[], struct selection *files, unsigned kib) {
 	FILE *manifest = tmpfile();
 	if (!manifest) {
 		perror("workspace manifest");
@@ -87,7 +112,7 @@ static int process_workspace(char *host, char *args[], unsigned options, struct 
 	}
 	int status = 1;
 	double scan = profiling() ? now_ms() : 0;
-	if (scan_workspace(".", manifest, files))
+	if (write_request(manifest, args, files, kib))
 		goto done;
 	if (profiling())
 		report_time("Local workspace scan", scan);
@@ -95,9 +120,6 @@ static int process_workspace(char *host, char *args[], unsigned options, struct 
 		perror("workspace manifest");
 		goto done;
 	}
-
-	char flags[12];
-	snprintf(flags, sizeof(flags), "%u", options);
 
 	/* Pipes and sockets can be unbounded. Keep their streaming SSH path. */
 	struct stat input;
@@ -111,7 +133,7 @@ static int process_workspace(char *host, char *args[], unsigned options, struct 
 			if (session < 0)
 				perror("workspace descriptors");
 			else
-				status = connected_workspace(session, args, flags);
+				status = connected_workspace(session);
 			if (profiling())
 				report_time("Workspace helper", start);
 			goto done;
@@ -141,10 +163,8 @@ static int process_workspace(char *host, char *args[], unsigned options, struct 
 	char number[32], reader[32];
 	snprintf(number, sizeof(number), "%d", fd);
 	snprintf(reader, sizeof(reader), "%d", guard[0]);
-	char *prefix[] = {
-		"python3", "-I", "-c", sync_helper, number, reader, host, flags
-	};
-	status = run_helper(args, prefix, sizeof(prefix) / sizeof(*prefix));
+	char *command[] = {"python3", "-I", "-c", sync_helper, number, reader, host, NULL};
+	status = run_stage("Workspace helper", command, STDIN_FILENO, STDOUT_FILENO);
 	close(guard[0]);
 	close(guard[1]);
 	close(fd);
@@ -175,7 +195,7 @@ int preview_workspace(const char *directory, struct selection *files) {
 	return status;
 }
 
-int run_workspace(char *host, char *args[], unsigned flags, struct selection *files) {
+int run_workspace(char *host, char *args[], struct selection *files) {
 	char path[PATH_MAX];
 	struct stat cwd, home;
 	const char *dir = getenv("HOME");
@@ -198,5 +218,6 @@ int run_workspace(char *host, char *args[], unsigned flags, struct selection *fi
 		char *prefix[] = {"python3", "-I", "-c", sync_helper, "--local"};
 		return run_helper(args, prefix, sizeof(prefix) / sizeof(*prefix));
 	}
-	return process_workspace(host, args, flags, files);
+	unsigned kib = limit ? (unsigned)strtoul(limit, NULL, 10) : 0;
+	return process_workspace(host, args, files, kib);
 }

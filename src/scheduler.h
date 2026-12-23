@@ -4,9 +4,8 @@
 #include <stdbool.h>
 #include "scan.h"
 
-enum sync_mode { SYNC_AUTO, SYNC_ON, SYNC_OFF, SYNC_DISCOVER, SYNC_BUILD };
+enum sync_mode { SYNC_AUTO, SYNC_ON, SYNC_OFF };
 
-int run_job(char *host, char *args[], int count, unsigned flags, enum sync_mode sync,
-		struct selection *files);
+int run_job(char *host, char *args[], int count, enum sync_mode sync, struct selection *files);
 
 #endif

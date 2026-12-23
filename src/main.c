@@ -149,10 +149,9 @@ int main(int argc, char *argv[]) {
 		return usage(argv[0]);
 
 	enum { DEFAULT_MODE, GENERIC_MODE, ADAPTER_MODE } mode = DEFAULT_MODE;
-	unsigned flags = 0;
-	enum sync_mode sync = build ? SYNC_BUILD : SYNC_AUTO;
+	enum sync_mode sync = build ? SYNC_ON : SYNC_AUTO;
 	char *host = NULL;
-	struct selection files = {0};
+	struct selection files = {.mode = build ? OUTPUT_AUTO : OUTPUT_EXPLICIT};
 	int i = preview ? 3 : 2;
 	while (i < argc) {
 		if (!strcmp(argv[i], "--tracked")) {
@@ -163,7 +162,6 @@ int main(int argc, char *argv[]) {
 				return usage(argv[0]);
 			i += 2;
 		} else if (strcmp(argv[i], "--verbose") == 0) {
-			flags |= WORKSPACE_VERBOSE;
 			files.verbose = true;
 			i++;
 		} else if (!strcmp(argv[i], "--generic") || !strcmp(argv[i], "--adapters")) {
@@ -185,17 +183,17 @@ int main(int argc, char *argv[]) {
 				return usage(argv[0]);
 			sync = !strcmp(argv[i++], "--sync") ? SYNC_ON : SYNC_OFF;
 		} else if (build && !strcmp(argv[i], "--report-only")) {
-			if (sync != SYNC_BUILD || files.output_count)
+			if (files.mode != OUTPUT_AUTO)
 				return usage(argv[0]);
-			sync = SYNC_DISCOVER;
+			files.mode = OUTPUT_REPORT;
 			i++;
 		} else if (!strcmp(argv[i], "--output") || !strcmp(argv[i], "--reuse-output")) {
 			bool reuse = !strcmp(argv[i], "--reuse-output");
-			if ((build && (sync != SYNC_BUILD || reuse)) || (flags & WORKSPACE_REUSE) ||
-				(reuse && files.output_count) || i + 1 >= argc || !*argv[i + 1] || *argv[i + 1] == '-')
+			if (files.mode == OUTPUT_REPORT || files.mode == OUTPUT_REUSE ||
+				(reuse && (build || files.output_count)) ||
+				i + 1 >= argc || !*argv[i + 1] || *argv[i + 1] == '-')
 				return usage(argv[0]);
-			if (reuse)
-				flags |= WORKSPACE_REUSE;
+			files.mode = reuse ? OUTPUT_REUSE : OUTPUT_EXPLICIT;
 			if (!files.outputs) {
 				files.outputs = calloc((size_t)argc / 2, sizeof(*files.outputs));
 				if (!files.outputs) {
@@ -217,10 +215,7 @@ int main(int argc, char *argv[]) {
 			break;
 		}
 	}
-	/* The scanner, scheduler and embedded workspace helper must agree. */
 	files.generic = mode != ADAPTER_MODE;
-	if (files.generic)
-		flags |= WORKSPACE_GENERIC;
 	if (preview) {
 		int status = i + 1 == argc ? preview_workspace(argv[i], &files) : usage(argv[0]);
 		free(files.rules);
@@ -230,9 +225,9 @@ int main(int argc, char *argv[]) {
 	if (i == argc || (filtered && sync == SYNC_OFF))
 		return usage(argv[0]);
 
-	if ((build && files.output_count) || (filtered && sync == SYNC_AUTO))
+	if (filtered && sync == SYNC_AUTO)
 		sync = SYNC_ON;
-	int status = run_job(host, &argv[i], argc - i, flags, sync, &files);
+	int status = run_job(host, &argv[i], argc - i, sync, &files);
 	free(files.outputs);
 	free(files.rules);
 	return status;

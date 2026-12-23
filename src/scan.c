@@ -96,7 +96,7 @@ static bool tracked(const struct index_paths *index, const char *name, bool dire
 
 /* JSON framing is local to the helper. Preserve arbitrary filename bytes
  * for its filesystem decoder, escaping only JSON syntax and controls. */
-static void write_name(FILE *stream, const char *name) {
+void write_json_string(FILE *stream, const char *name) {
 	fputc('"', stream);
 	for (const unsigned char *p = (const unsigned char *)name; *p; p++) {
 		if (*p < 32)
@@ -114,7 +114,7 @@ static void skipped(const struct selection *files, const char *name, const char 
 	if (!files->verbose)
 		return;
 	fprintf(stderr, "[distx] Skipped ");
-	write_name(stderr, name);
+	write_json_string(stderr, name);
 	fprintf(stderr, " (%s)\n", reason);
 }
 
@@ -188,7 +188,7 @@ static int hash_file(const char *path, const char *relative, FILE *manifest, boo
 	if (!*first)
 		fputc(',', manifest);
 	*first = false;
-	write_name(manifest, relative);
+	write_json_string(manifest, relative);
 	/* The local identity pins the scanned version until upload, even across a queue. */
 	if (fprintf(manifest, ":[\"%s\",%d,%jd,[%ju,%ju,%ju,%jd,%ld,%jd,%ld,%d]]",
 		hash, executable, (intmax_t)st.st_size, (uintmax_t)st.st_dev,
@@ -452,16 +452,8 @@ int scan_workspace(const char *directory, FILE *manifest, struct selection *file
 		fprintf(stderr, "distx: cannot check ignored files\n");
 		goto done;
 	}
-	/* Both local helper transports read [output paths, input records]. */
-	fputs("[[", manifest);
-	for (size_t i = 0; i < files->output_count; i++) {
-		if (i)
-			fputc(',', manifest);
-		write_name(manifest, files->outputs[i]);
-	}
-	fputs("],", manifest);
 	status = hash_inputs(directory, paths, ignored, manifest, &index);
-	if (!status && (fputc(']', manifest) == EOF || ferror(manifest))) {
+	if (!status && ferror(manifest)) {
 		perror("workspace manifest");
 		status = 1;
 	}

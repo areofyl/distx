@@ -139,6 +139,11 @@ grep -q '0 sent, 2 unchanged, 0 removed, 1 reused by content' "$tmp/log"
 # The local manifest must preserve JSON metacharacters, controls, UTF-8
 # and names containing bytes outside UTF-8.
 odd=$(printf 'quote"\\tab\tnewline\n\303\251\377')
+# The same command vector must survive both helper transports, even when
+# arguments look like distx options or contain JSON syntax.
+remote --sync sh -c 'printf "%s\000" "$@"' sh '' "$odd" --profile --output '' > "$tmp/result"
+printf '%s\000' '' "$odd" --profile --output '' > "$tmp/expected"
+cmp "$tmp/expected" "$tmp/result"
 printf exact > "$odd"
 remote --sync cat "$odd" > "$tmp/result"
 cmp "$odd" "$tmp/result"
@@ -474,7 +479,7 @@ if DISTX_DOWNLOAD_KIB=-1 remote --output build/plain cp payload build/plain; the
 	exit 1
 fi
 grep -q 'DISTX_DOWNLOAD_KIB must be' "$tmp/log"
-DISTX_DOWNLOAD_KIB=192 DISTX_COMPRESS=0 remote --profile --output build/plain cp payload build/plain
+DISTX_DOWNLOAD_KIB=000192 DISTX_COMPRESS=0 remote --profile --output build/plain cp payload build/plain
 grep -q 'Artifact download limit: 192 KiB/s' "$tmp/log"
 grep -q 'Full-file compression: off' "$tmp/log"
 grep -q "Uploaded $upload bytes for 65536 bytes" "$tmp/log"

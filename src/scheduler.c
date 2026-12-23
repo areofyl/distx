@@ -19,9 +19,7 @@
 
 struct job {
 	char **args;
-	bool verbose;
 	bool sync;
-	unsigned flags;
 	int count;
 	double started;
 	struct command_plan plan;
@@ -29,12 +27,13 @@ struct job {
 };
 
 static int execute_job(char *host, const struct job *job) {
-	if (!strcmp(host, "localhost") && !(job->flags & (WORKSPACE_DISCOVER | WORKSPACE_AUTO_OUTPUTS)))
+	enum output_mode mode = job->files->mode;
+	if (!strcmp(host, "localhost") && mode != OUTPUT_REPORT && mode != OUTPUT_AUTO)
 		return run_stage("Local execution", job->args, STDIN_FILENO, STDOUT_FILENO);
 	if (job->plan.execute)
 		return job->plan.execute(host, job->args, job->count, &job->plan);
 	double start = profiling() ? now_ms() : 0;
-	int status = job->sync ? run_workspace(host, job->args, job->flags, job->files) :
+	int status = job->sync ? run_workspace(host, job->args, job->files) :
 		run_ssh(host, job->args, STDIN_FILENO, STDOUT_FILENO);
 	if (profiling() && strcmp(host, "localhost"))
 		report_time("Remote execution total", start);
@@ -42,7 +41,7 @@ static int execute_job(char *host, const struct job *job) {
 }
 
 static int run_on_host(char *host, const struct job *job) {
-	if (job->verbose)
+	if (job->files->verbose)
 		fprintf(stderr, "[distx] Executing on %s\n", host);
 	if (profiling()) {
 		fprintf(stderr, "[distx] Host: %s\n", host);
@@ -264,19 +263,13 @@ cleanup:
 	return status;
 }
 
-int run_job(char *host, char *args[], int count, unsigned flags, enum sync_mode sync,
-		struct selection *files) {
-	struct job job = {.args = args, .verbose = flags & WORKSPACE_VERBOSE, .files = files, .count = count};
+int run_job(char *host, char *args[], int count, enum sync_mode sync, struct selection *files) {
+	struct job job = {.args = args, .files = files, .count = count};
 	if (profiling())
 		job.started = now_ms();
-	bool generic = flags & WORKSPACE_GENERIC;
-	job.flags = flags | (profiling() ? WORKSPACE_PROFILE : 0) |
-		(sync == SYNC_DISCOVER ? WORKSPACE_DISCOVER : 0) |
-		(sync == SYNC_BUILD ? WORKSPACE_AUTO_OUTPUTS : 0);
-	if (!generic && sync == SYNC_AUTO && tools.plan)
+	if (!files->generic && sync == SYNC_AUTO && tools.plan)
 		job.plan = tools.plan(args, count);
-	job.sync = sync == SYNC_ON || sync == SYNC_DISCOVER || sync == SYNC_BUILD ||
-		job.plan.workspace;
+	job.sync = sync == SYNC_ON || job.plan.workspace;
 	if (!host)
 		host = getenv("DISTX_HOST");
 	if (job.plan.prefer_local && !(host && *host))

@@ -31,9 +31,11 @@ def scanned_file(name, identity):
 def workspace_key():
 	return hashlib.sha256(os.fsencode(socket.gethostname() + '\0' + os.getcwd())).hexdigest()
 
-def read_manifest(fd, preview=False):
+def read_local(fd):
 	with os.fdopen(fd, 'rb') as stream:
-		outputs, files = json.loads(os.fsdecode(stream.read()))
+		return json.loads(os.fsdecode(stream.read()))
+
+def prepare_inputs(files, preview=False):
 	identities, inputs = {}, set()
 	for name, info in files.items():
 		dev, ino, mode, sec, ns, csec, cns, selected = info.pop()
@@ -45,7 +47,7 @@ def read_manifest(fd, preview=False):
 			info[0] = "b3-" + info[0]
 		if selected:
 			inputs.add(name)
-	return files, identities, inputs, outputs
+	return identities, inputs
 
 def forward_input(fd):
 	try:
@@ -63,15 +65,20 @@ def forward_input(fd):
 def ssh_command(host, receiver):
 	return ['ssh', '-T', '--', host, 'python3 -I -c ' + shlex.quote(receiver)]
 
-def workspace(manifest, host, flags, command, receiver, worker=None, client=None, cache=None):
-	verbose = bool(flags & 1)
-	profile = bool(flags & 2)
-	discover = bool(flags & 8)
-	generic = adapters is None or bool(flags & 32)
-	if profile:
-		start = perf_counter()
-	files, identities, inputs, paths = read_manifest(manifest)
-	outputs = [str(output_path(name)) for name in paths]
+def workspace(manifest, host, receiver, worker=None, client=None, cache=None):
+	start = perf_counter()
+	request = read_local(manifest)
+	mode = request['mode']
+	if mode not in ('explicit', 'reuse', 'report', 'auto'):
+		sys.exit('distx: unknown workspace output mode')
+	verbose = request['verbose']
+	profile = request['profile']
+	generic = adapters is None or request['generic']
+	automatic = mode == 'auto'
+	command = request['command']
+	files = request['files']
+	identities, inputs = prepare_inputs(files)
+	outputs = [str(output_path(name)) for name in request['outputs']]
 	requested = set(outputs)
 	if outputs:
 		if len(requested) != len(outputs):
@@ -81,7 +88,6 @@ def workspace(manifest, host, flags, command, receiver, worker=None, client=None
 				sys.exit('distx: conflicting output paths: ' + name)
 			files.pop(name, None)
 		known, stamps = local_artifacts(outputs, requested, cache, verbose)
-	automatic = bool(flags & 16)
 	key = workspace_key()
 	# Previously returned binaries in the project root must not be uploaded
 	# as sources on the next sync, even when the caller switches commands.
@@ -89,7 +95,7 @@ def workspace(manifest, host, flags, command, receiver, worker=None, client=None
 	if not automatic:
 		installed = None
 	compress = compression_mode('zstd') if os.environ.get('DISTX_COMPRESS') != '0' else None
-	kib = int(os.environ.get('DISTX_DOWNLOAD_KIB', '0'))
+	kib = request['kib']
 	if profile and kib:
 		print(f'[distx] Artifact download limit: {kib} KiB/s', file=sys.stderr)
 	connection = nullcontext(worker) if worker else subprocess.Popen(
@@ -112,7 +118,7 @@ def workspace(manifest, host, flags, command, receiver, worker=None, client=None
 			snapshot = bytes.fromhex(key) + digest
 			update = cache.manifest_update(snapshot, files, payload)
 		parser = None
-		reuse = bool(flags & 4) and inline is not None
+		reuse = mode == 'reuse' and inline is not None
 		if not generic:
 			try:
 				parser = adapters.prepare(command, host, automatic, verbose)
@@ -122,7 +128,7 @@ def workspace(manifest, host, flags, command, receiver, worker=None, client=None
 			if reuse and adapters.force_build(command):
 				reuse = False
 		header = [key, update, command, outputs, parser, compress, version, inline, profile, reuse, kib,
-			discover, automatic and not parser, generic]
+			mode == 'report', automatic and not parser, generic]
 		proc.stdin.write(json.dumps(header).encode() + b'\n')
 		if worker is not None:
 			proc.stdin.write(digest)
@@ -213,18 +219,15 @@ def local_request(client, host, worker, cache, receiver):
 		os.close(fd)
 	manifest = receive_fd(client)
 	with client.makefile('rb') as stream:
-		mask, flags, size = stream.readline().split()
-		fields = read_exact(stream, int(size)).split(b'\0')
-	cwd, *fields = fields
-	end = fields.index(b'')
-	if len(fields) < end + 3 or fields[-1]:
-		raise ValueError('truncated workspace request')
+		mask, size = stream.readline().split()
+		cwd, *environment, end = read_exact(stream, int(size)).split(b'\0')
+	if end:
+		raise ValueError('truncated workspace environment')
 	os.chdir(cwd)
 	os.umask(int(mask))
 	os.environb.clear()
-	os.environb.update(entry.split(b'=', 1) for entry in fields[:end])
-	command = [os.fsdecode(arg) for arg in fields[end+1:-1]]
-	return workspace(manifest, host, int(flags), command, receiver, worker, client, cache)
+	os.environb.update(entry.split(b'=', 1) for entry in environment)
+	return workspace(manifest, host, receiver, worker, client, cache)
 
 def serve(host, receiver):
 	cache = ArtifactCache()
@@ -265,7 +268,8 @@ def main(receiver):
 	try:
 		if sys.argv[1] == '--preview':
 			os.chdir(sys.argv[2])
-			files, _, selected, _ = read_manifest(0, preview=True)
+			files = read_local(0)
+			_, selected = prepare_inputs(files, preview=True)
 			InstalledOutputs(workspace_key(), files, selected)
 			for name, info in files.items():
 				print(info[0], name, sep='  ')
@@ -283,7 +287,7 @@ def main(receiver):
 			sys.exit(local_build(sys.argv[2:]))
 		if sys.argv[1] == '--serve':
 			sys.exit(serve(sys.argv[2], receiver))
-		guard, host, flags, *command = sys.argv[2:]
-		sys.exit(workspace(int(sys.argv[1]), host, int(flags), command, receiver, client=int(guard)))
+		manifest, guard, host = sys.argv[1:]
+		sys.exit(workspace(int(manifest), host, receiver, client=int(guard)))
 	except (OSError, ValueError, KeyError, zlib.error) as error:
 		sys.exit(f'distx: workspace sync failed: {error}')
