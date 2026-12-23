@@ -1,0 +1,15 @@
+case,condition,project,command,wall_s,exit,expected_exit,downloads,compiled_packages,downloaded_crates,arm64_run
+empty,Empty worker cache without a lockfile,alpha,distx run --host foo cargo build --offline,0.466,101,101,0,0,,
+fresh,First online build without a lockfile,alpha,distx run --host foo cargo build,26.486,0,0,11,12,memchr v2.8.4 | unicode-ident v1.0.27 | itoa v1.0.19 | proc-macro2 v1.0.107 | zmij v1.0.23 | quote v1.0.47 | serde_derive v1.0.230 | serde_core v1.0.230 | serde v1.0.230 | serde_json v1.0.157 | syn v3.0.10,passed
+warm,Only the worker has Cargo.lock,alpha,distx run --host foo cargo build --offline --locked,0.327,0,0,0,0,,passed
+edit,Source change with a warm cache,alpha,distx run --host foo cargo build --offline --locked,0.714,0,0,0,1,,passed
+shared,Second project with identical dependency versions and a separate target directory,beta,distx run --host foo cargo build --offline --locked,15.024,0,0,0,12,,passed
+baseline,Local lockfile matches worker with itoa 1.0.19,alpha,distx run --host foo cargo build --frozen,0.342,0,0,0,0,,passed
+absent,Local lockfile changed to uncached itoa 1.0.17,alpha,distx run --host foo cargo build --frozen,0.318,101,101,0,0,,
+updated,Same local lockfile with downloads enabled,alpha,distx run --host foo cargo build --locked,5.26,0,0,1,3,itoa v1.0.17,passed
+cached,Repeat after itoa 1.0.17 was cached,alpha,distx run --host foo cargo build --frozen,0.319,0,0,0,0,,passed
+rollback,Restore lockfile with itoa 1.0.19,alpha,distx run --host foo cargo build --frozen,0.946,0,0,0,0,,passed
+stale,Add itoa =1.0.17 to manifest with stale lockfile,alpha,distx run --host foo cargo build --frozen,0.316,101,101,0,0,,
+remote_update,Allow worker to change its own lockfile offline,alpha,distx run --host foo cargo build --offline,1.628,0,0,0,1,,passed
+stale_again,Local lockfile still stale after worker update,alpha,distx run --host foo cargo build --frozen,0.331,101,101,0,0,,
+fixed,Regenerate Cargo.lock on the client,alpha,distx run --host foo cargo build --frozen,0.374,0,0,0,0,,passed
