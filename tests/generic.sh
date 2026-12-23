@@ -153,6 +153,22 @@ multiple_outputs() (
 		printf restored > config.h
 	' </dev/null 2>"$tmp/log"
 	test "$(cat config.h)" = restored
+
+	# A different command must not turn a returned file into a synced input.
+	"$distx" run --host example --reuse-output .private/result sh -ec '
+		mkdir -p .private
+		printf hidden > .private/result
+	' </dev/null
+	"$distx" sync --dry-run . > "$tmp/preview"
+	test ! -s "$tmp/preview"
+	"$distx" run --host example --sync --verbose true </dev/null 2>"$tmp/log"
+	grep -q '0 sent, 0 unchanged, 0 removed, 0 reused' "$tmp/log"
+	"$distx" build "$@" sh -ec 'test "$(cat config.h)" = restored' </dev/null 2>"$tmp/log"
+	printf local > config.h
+	"$distx" run --host example --sync cat config.h </dev/null > "$tmp/result"
+	test "$(cat "$tmp/result")" = restored
+	"$distx" run --host example --include config.h cat config.h </dev/null > "$tmp/result"
+	cmp config.h "$tmp/result"
 )
 multiple_outputs once
 for option in --output --reuse-output; do

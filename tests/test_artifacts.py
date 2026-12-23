@@ -62,11 +62,19 @@ class Publication(unittest.TestCase):
 			if dst == 'new':
 				raise OSError(28, 'simulated disk full')
 			link(src, dst, **kwargs)
-		with patch.object(os, 'link', full), self.assertRaises(OSError):
-			publish({'old': 'first', 'new': 'second'}, stamps, None, None)
+		state = self.records()
+		with state.lock(), patch.object(os, 'link', full), self.assertRaises(OSError):
+			publish({'old': 'first', 'new': 'second'}, stamps, state, None)
 		self.assertEqual(Path('old').read_text(), 'original')
 		self.assertFalse(Path('new').exists())
+		self.assertFalse(self.records().stamps)
 		self.assertFalse(list(Path('.').glob('*.old')))
+
+	def test_explicit_batch_rejects_other_outputs(self):
+		wire = BytesIO(b'["file","unrequested",0,false]\n')
+		with self.assertRaisesRegex(SystemExit, 'unexpected output'):
+			receive_outputs(SimpleNamespace(stdout=wire), {'one'}, False, {}, None,
+				None, False, None, self.records(), persistent=True)
 
 	def test_incomplete_explicit_batch(self):
 		Path('one').write_text('original')

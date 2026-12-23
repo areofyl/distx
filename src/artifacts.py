@@ -87,7 +87,12 @@ class InstalledOutputs:
 		self.path = Path.home() / '.distx' / 'outputs' / key
 		self.stamps = {}
 		for name, expected in load_outputs(self.path).items():
-			if not eligible(name) or name in selected:
+			if name in selected:
+				continue
+			# Even explicitly requested hidden paths stay out of implicit uploads.
+			# Only eligible paths can be replaced by automatic discovery.
+			inputs.pop(name, None)
+			if not eligible(name):
 				continue
 			try:
 				current = artifact_stamp(os.lstat(name))
@@ -95,9 +100,6 @@ class InstalledOutputs:
 				continue
 			if list(current) == expected:
 				self.stamps[name] = current
-			# A local edit revokes permission to replace the file. Only a
-			# tracked or explicitly included path becomes an input again.
-			inputs.pop(name, None)
 		self.inputs = inputs
 
 	@contextmanager
@@ -205,7 +207,7 @@ def publish(pending, stamps, installed, client):
 			check_client(client)
 			check_destination(name, stamps.get(name))
 			if name in stamps:
-				# An explicit single output needs only one atomic rename.
+				# An ownership update can fail even after a single rename.
 				if installed is not None or len(pending) > 1:
 					backup = tmp + '.old'
 					os.link(name, backup, follow_symlinks=False)
@@ -241,7 +243,11 @@ def publish(pending, stamps, installed, client):
 				restored.append(name)
 			os.unlink(backup)
 		if restored and installed is not None:
-			installed.remember({name: artifact_stamp(os.lstat(name)) for name in restored})
+			# A failed explicit build must not claim a user's preexisting file.
+			owned = {name: artifact_stamp(os.lstat(name)) for name in restored
+				if name in installed.stamps}
+			if owned:
+				installed.remember(owned)
 		raise
 	for backup in backups.values():
 		os.unlink(backup)
@@ -249,6 +255,7 @@ def publish(pending, stamps, installed, client):
 def receive_outputs(proc, requested, verbose, stamps, client, cache, profile, codec, installed=None, persistent=False):
 	# Stage beside the destination. A failed command or SSH connection must
 	# leave the last successful build untouched.
+	automatic = installed is not None and not requested
 	pending = {}
 	unchanged = set()
 	stats = {}
@@ -284,7 +291,7 @@ def receive_outputs(proc, requested, verbose, stamps, client, cache, profile, co
 				else:
 					name, size, executable = args
 				path = output_path(name)
-				if installed is not None:
+				if automatic:
 					expected = eligible(name) and name not in installed.inputs
 				else:
 					expected = name in requested
@@ -345,7 +352,7 @@ def receive_outputs(proc, requested, verbose, stamps, client, cache, profile, co
 				sys.exit('distx: missing build output: ' + min(missing))
 			# A different command may have produced the same output before. It
 			# wasn't a delta basis, but still has a verified local identity.
-			if installed is not None:
+			if automatic:
 				for name in pending:
 					if name in installed.stamps:
 						stamps[name] = installed.stamps[name]

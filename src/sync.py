@@ -93,7 +93,7 @@ def workspace(manifest, host, receiver, worker=None, client=None, cache=None):
 	# Previously returned binaries in the project root must not be uploaded
 	# as sources on the next sync, even when the caller switches commands.
 	installed = InstalledOutputs(key, files, inputs)
-	if not automatic:
+	if not automatic and not requested:
 		installed = None
 	compress = compression_mode('zstd') if os.environ.get('DISTX_COMPRESS') != '0' else None
 	kib = request['kib']
