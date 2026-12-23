@@ -26,6 +26,10 @@ remote() {
 	"$distx" run --verbose --host test-host "$@" 2>"$tmp/log" </dev/null
 }
 
+build_remote() {
+	"$distx" build --verbose --host test-host "$@" 2>"$tmp/log" </dev/null
+}
+
 cd "$tmp/project"
 export TEST_BASIS="$PWD/build/delta"
 git init -q
@@ -534,7 +538,7 @@ done
 printf local > "${TEST_BASIS%/build/delta}/target/debug/second"
 EOF
 chmod +x cargo
-if remote --sync ./cargo build; then exit 1; fi
+if build_remote ./cargo build; then exit 1; fi
 grep -q 'refusing to overwrite unverified local output: target/debug/second' "$tmp/log"
 test ! -e target/debug/first
 test "$(cat target/debug/second)" = local
@@ -575,6 +579,9 @@ printf '{"test-host":"%s/bin/cross cargo"}\n' "$tmp" > "$config"
 grep -q 'compiler-artifact' "$tmp/result"
 grep -qxF '[distx] Created target/arm64/release/example' "$tmp/log"
 test ! -e target/arm64/release/example
+remote cargo build --release > "$tmp/result"
+grep -q 'compiler-artifact' "$tmp/result"
+test ! -e target/arm64/release/example
 "$distx" build --host test-host cargo build --release </dev/null >"$tmp/result" 2>"$tmp/log"
 test "$(cat target/arm64/release/example)" = cross
 test "$(remote cargo check 'two words')" = 'two words'
@@ -598,16 +605,16 @@ if command -v cargo >/dev/null && command -v rustc >/dev/null; then
 	mkdir src
 	printf '[package]\nname = "distx-example"\nversion = "0.1.0"\nedition = "2021"\n' > Cargo.toml
 	printf 'fn main() { println!("returned"); }\n' > src/main.rs
-	remote cargo build --offline
+	build_remote cargo build --offline
 	test "$(target/debug/distx-example)" = returned
-	remote cargo build --offline
+	build_remote cargo build --offline
 	grep -q 'Unchanged target/debug/distx-example' "$tmp/log"
 	if [ "${1:-}" = --connected ]; then
-		remote cargo build --offline
+		build_remote cargo build --offline
 		grep -q 'Reused worker chunk signatures for target/debug/distx-example' "$tmp/log"
 	fi
 	mv target/debug/distx-example "$tmp/first"
-	remote cargo build --offline
+	build_remote cargo build --offline
 	cmp "$tmp/first" target/debug/distx-example
 fi
 

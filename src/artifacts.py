@@ -200,7 +200,7 @@ def receive_outputs(proc, output, verbose, stamps, client, cache, profile, codec
 				if installed is not None:
 					expected = eligible(name) and name not in installed.inputs
 				else:
-					expected = name == output if output else path.parts[0] == 'target'
+					expected = name == output
 				if name in pending or name in unchanged or name != str(path) or not expected:
 					sys.exit('distx: unexpected output: ' + name)
 				path.parent.mkdir(parents=True, exist_ok=True)

@@ -17,3 +17,5 @@ test "$(./distx run --host foo cc hello.o -o hello)" = "foo 'cc' 'hello.o' '-o' 
 unset DISTX_HOST
 test "$(./distx run cc hello.o -o hello)" = local
 test "$(./distx run cc -dumpmachine)" = local
+test "$(./distx exec localhost cc -dumpmachine)" = local
+test "$(./distx run --host foo --no-sync cc -c missing.c -o out.o)" = "foo 'cc' '-c' 'missing.c' '-o' 'out.o'"

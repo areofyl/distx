@@ -87,12 +87,12 @@ def workspace(manifest, host, flags, output, command, receiver, worker=None, cli
 		output = str(output_path(output))
 		files.pop(output, None)
 		known, stamps = local_artifacts([output], output, False, cache, verbose)
-	cargo = (not discover and not output and Path(command[0]).name == 'cargo' and command[1:2] == ['build']
+	automatic = bool(flags & 16)
+	cargo = (automatic and Path(command[0]).name == 'cargo' and command[1:2] == ['build']
 		and not any(arg.startswith('--message-format') for arg in command))
 	key = hashlib.sha256(os.fsencode(socket.gethostname() + '\0' + os.getcwd())).hexdigest()
 	# Previously returned binaries in the project root must not be uploaded
 	# as sources on the next sync, even when the caller switches commands.
-	automatic = bool(flags & 16) and not cargo
 	installed = InstalledOutputs(key, files, automatic, inputs)
 	if not automatic:
 		installed = None
@@ -138,7 +138,7 @@ def workspace(manifest, host, flags, output, command, receiver, worker=None, cli
 			if any(arg == '--always-make' or re.match(r'^-[^-]*B', arg) for arg in command[1:]):
 				reuse = False
 		header = [key, update, command, output, cargo, compress, version, inline, profile, reuse, kib,
-			discover, automatic]
+			discover, automatic and not cargo]
 		proc.stdin.write(json.dumps(header).encode() + b'\n')
 		if worker is not None:
 			proc.stdin.write(digest)
@@ -207,7 +207,7 @@ def workspace(manifest, host, flags, output, command, receiver, worker=None, cli
 			writer = os.dup(proc.stdin.fileno())
 			proc.stdin.close()
 			threading.Thread(target=forward_input, args=(writer,), daemon=True).start()
-		return receive_outputs(proc, output, verbose or bool(flags & 16), stamps,
+		return receive_outputs(proc, output, verbose or automatic, stamps,
 			client, cache, profile, compress, installed)
 
 def receive_fd(sock, allow_eof=False):

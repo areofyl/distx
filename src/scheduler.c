@@ -256,7 +256,7 @@ int run_job(char *host, char *args[], int count, bool verbose, enum sync_mode sy
 		host = getenv("DISTX_HOST");
 	/* Only the pool may choose a local link or compiler probe. A pinned
 	 * command still runs on its requested host even without a C adapter. */
-	if (!job.sync && !can_distribute(args, count, &job.compile) && !(host && *host))
+	if (!job.sync && sync != SYNC_OFF && !can_distribute(args, count, &job.compile) && !(host && *host))
 		return run_on_host("localhost", &job);
 	if (host && *host) {
 		if (*host == '-') {

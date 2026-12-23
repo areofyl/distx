@@ -36,20 +36,20 @@ int main(int argc, char *argv[]) {
 			"       distx sync --dry-run [filters] <directory>\n"
 			"       distx worker\n"
 			"\nCommands:\n"
-			"  run        Execute a command\n"
+			"  run        Schedule one command. Workspace files stay remote unless --output is used.\n"
 			"  build      Run any command and return likely build products from the worker\n"
 			"             Looks for executables, libraries and packages. Requires Python 3.\n"
 			"             Remote builds sync the project first.\n"
 			"  connect    Reuse SSH workers for workspace builds, C, exec and ping\n"
 			"  disconnect Close the session after the current command\n"
-			"  exec       Run a worker command with piped or redirected stdin\n"
+			"  exec       Execute directly on one host without syncing or interpreting the command\n"
 			"  ping       Measure worker round trips in one session (default 1)\n"
 			"  sync       List BLAKE3 hashes and workspace paths locally without transferring files\n"
 			"  worker     Serve PING, EXEC, EXECV, EXECI and QUIT on stdin\n"
 			"\nOptions:\n"
 			"  --host <host>  Run via SSH or use localhost to run locally\n"
 			"  --sync         Sync the current directory before any remote command\n"
-			"  --no-sync      Run remotely without synchronizing the workspace\n"
+			"  --no-sync      Run directly without workspace sync or compiler handling\n"
 			"  --tracked      Only send files in the Git index, using their working copies\n"
 			"  --include PATH Only send named files or trees, including generated inputs (repeatable)\n"
 			"  --exclude PATH Omit a file or tree, even if tracked or included (repeatable)\n"
@@ -67,7 +67,7 @@ int main(int argc, char *argv[]) {
 			"\nRemote workspaces (Python 3 on both machines):\n"
 			"  make, gmake, ninja, cargo build/check/test/run and go build/test sync automatically.\n"
 			"  Preview with distx sync --dry-run . before using a trusted host.\n"
-			"  distx run with cargo build returns binaries under target/ automatically.\n"
+			"  distx build uses Cargo reports for binaries under target/.\n"
 			"  Use distx build --output <path> to override automatic selection.\n"
 			"  For cargo build/check, map SSH hosts to remote executables in ~/.distx/cargo.json\n"
 			"  e.g. {\"builder\":\"/opt/cross/bin/cargo\"}. Explicit Cargo paths take priority.\n"
@@ -103,6 +103,8 @@ int main(int argc, char *argv[]) {
 	if (argc >= 4 && !strcmp(argv[1], "exec")) {
 		if (!*argv[2] || argv[2][0] == '-')
 			return usage(argv[0]);
+		if (!strcmp(argv[2], "localhost"))
+			return run_stage("Local execution", &argv[3], STDIN_FILENO, STDOUT_FILENO);
 		return worker_session(argv[2], 0, &argv[3], STDIN_FILENO, STDOUT_FILENO);
 	}
 
