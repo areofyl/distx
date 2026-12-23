@@ -1,4 +1,5 @@
 """Inspect and reclaim inactive worker trees. All removal is opt-in."""
+from collections import Counter
 from contextlib import contextmanager
 import fcntl
 import json
@@ -12,6 +13,8 @@ import tempfile
 from time import strftime, localtime
 
 from .products import load_outputs, save_outputs
+
+ADDRESS = re.compile(r'(?:b3-)?[0-9a-f]{64}')
 
 def private_dir(path):
 	path.mkdir(mode=0o700, exist_ok=True)
@@ -57,9 +60,64 @@ def workspace_lock(project, create=False):
 	finally:
 		os.close(fd)
 
-def usage(project):
+def index_existing(root, pool):
+	# Older workers kept only per-project objects. Index them once without
+	# opening build trees. Every hit still goes through content verification.
+	for _, project in candidates(root):
+		objects = project / 'objects'
+		try:
+			info = objects.lstat()
+			if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+				continue
+			with os.scandir(objects) as entries:
+				for entry in entries:
+					if ADDRESS.fullmatch(entry.name) and entry.is_file(follow_symlinks=False):
+						try:
+							os.link(entry.path, pool / entry.name, follow_symlinks=False)
+						except (FileExistsError, FileNotFoundError):
+							pass
+		except FileNotFoundError:
+			continue
+
+@contextmanager
+def object_pool(root):
+	# Serialize only index changes. Never wait for a workspace lock, a
+	# transfer or a build while holding this lock.
+	pool = private_dir(root / 'objects')
+	fd = os.open(pool / '.lock', os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+	try:
+		if not stat.S_ISREG(os.fstat(fd).st_mode):
+			sys.exit('distx: invalid object lock')
+		fcntl.flock(fd, fcntl.LOCK_EX)
+		# Mark completion only after the pass so interruption is retryable.
+		if not os.fstat(fd).st_size:
+			index_existing(root, pool)
+			os.write(fd, b'1')
+		yield pool
+	finally:
+		os.close(fd)
+
+def collect_objects(root, addresses=None):
+	# Each workspace owns a hard link. The index alone keeps no data alive.
+	if not (root / 'objects').exists():
+		return
+	with object_pool(root) as pool:
+		if addresses is None:
+			addresses = os.listdir(pool)
+		for address in addresses:
+			if not ADDRESS.fullmatch(address):
+				continue
+			path = pool / address
+			try:
+				if path.lstat().st_nlink == 1:
+					path.unlink()
+			except FileNotFoundError:
+				pass
+
+def usage(project, links=None):
 	total = 0
-	links = set()
+	if links is None:
+		links = {}
 	def failed(error):
 		raise error
 	for _, dirs, files, fd in os.fwalk(project, onerror=failed, follow_symlinks=False):
@@ -71,7 +129,7 @@ def usage(project):
 					key = (info.st_dev, info.st_ino)
 					if key in links:
 						continue
-					links.add(key)
+					links[key] = info.st_blocks * 512
 				total += info.st_blocks * 512
 			except FileNotFoundError:
 				continue
@@ -133,16 +191,21 @@ def manage(action, value, apply, keep=None):
 	elif action != 'list':
 		sys.exit('distx: unknown workspace action')
 	rows = []
+	owners = Counter()
+	linked = {}
 	total = 0
 	for used, project in sorted(candidates(root)):
 		if action == 'remove' and project.name != value:
 			continue
 		try:
-			size = usage(project)
+			links = {}
+			size = usage(project, links)
 		except FileNotFoundError:
 			continue
 		rows.append([project.name, size, used, 'keep'])
-		total += size
+		linked[project.name] = links
+		total += size - sum(n for inode, n in links.items() if owners[inode])
+		owners.update(links.keys())
 	if action == 'remove' and not rows:
 		sys.exit('distx: workspace not found')
 	for row in rows:
@@ -164,9 +227,13 @@ def manage(action, value, apply, keep=None):
 					with tempfile.TemporaryDirectory(dir=root) as trash:
 						os.rename(project, Path(trash) / 'old')
 				row[3] = 'removed' if apply else 'would-remove'
-				total -= size
+				# A busy or retained workspace can still own the same blocks.
+				owners.subtract(linked[key].keys())
+				total -= size - sum(n for inode, n in linked[key].items() if owners[inode])
 		except FileNotFoundError:
 			row[3] = 'changed'
+	if apply and action in ('remove', 'prune') and any(row[3] == 'removed' for row in rows):
+		collect_objects(root)
 	return rows, total, budget(root)
 
 def command(args, invoke):

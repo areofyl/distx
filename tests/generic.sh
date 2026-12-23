@@ -99,18 +99,18 @@ content_inputs() (
 	cp data script
 	chmod +x script
 	sync_inputs 'test -x script; test ! -x data; echo changed > script; cp data result' \
-		'1 sent, 0 unchanged, 0 removed, 1 reused by content'
+		"$2 sent, 0 unchanged, 0 removed, $((2 - $2)) reused by content"
 	sync_inputs 'cmp data script; cp script result' '0 sent, 1 unchanged, 0 removed, 1 reused by content'
 	chmod -x script
 	sync_inputs 'test ! -x script; cp script result' '0 sent, 1 unchanged, 0 removed, 1 reused by content'
 	rm script
 	printf altered > data
-	sync_inputs 'cp data result' '1 sent, 0 unchanged, 1 removed'
+	sync_inputs 'cp data result' "$2 sent, 0 unchanged, 1 removed"
 	printf initial > data
 	sync_inputs 'cp data result' '0 sent, 0 unchanged, 0 removed, 1 reused by content'
 	if grep -q 'Uploaded' "$tmp/log"; then exit 1; fi
 )
-content_inputs cold
+content_inputs cold 1
 
 # Explicit batches use the same protocol with and without a persistent worker.
 multiple_outputs() (
@@ -168,7 +168,7 @@ done
 
 "$distx" connect example >/dev/null
 trap '"$distx" disconnect example >/dev/null; rm -rf "$tmp"' EXIT
-content_inputs warm
+content_inputs warm 0
 multiple_outputs connected
 grep -q 'persistent workspace worker' "$tmp/log"
 "$distx" build --generic --verbose --exclude omitted --host example cargo build </dev/null 2>"$tmp/log"

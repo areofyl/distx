@@ -15,12 +15,12 @@ exec sh -c "$4"
 EOF
 chmod +x "$tmp/bin/ssh"
 python3 -B - "$tmp" <<'PY'
-import os, sys
+import hashlib, os, sys
 from pathlib import Path
 from io import BytesIO
 from src.cas import Inputs
-from src.storage import usage
-from src.transfer import SIZE
+from src.storage import manage, private_dir, usage, workspaces
+from src.transfer import BLOCK, SIZE
 root = Path(sys.argv[1]) / 'accounting'
 root.mkdir()
 (root / 'one').write_bytes(b'a' * 65536)
@@ -40,6 +40,51 @@ for prefix in ('', 'b3-'):
 	else:
 		raise AssertionError('accepted corrupt input')
 	assert not list((root / 'objects').iterdir())
+
+# Both workers see a miss before either transfer completes. Publication
+# must converge on one object while each build gets a separate file.
+base = workspaces()
+legacy = private_dir(base / ('c' * 64))
+private_dir(legacy / 'tree')
+(legacy / 'lock').touch()
+old_address = hashlib.sha256(b'previous').hexdigest()
+old = private_dir(legacy / 'objects') / old_address
+old.write_bytes(b'previous')
+payload = os.urandom(400 * 1024)
+address = hashlib.sha256(payload).hexdigest()
+files = {'dep': [address, 0, len(payload)]}
+requests = []
+for key in ('a' * 64, 'b' * 64):
+	project = private_dir(base / key)
+	private_dir(project / 'tree')
+	(project / 'lock').touch()
+	request = Inputs(project, private_dir(project / 'stage'), files, ['dep'])
+	assert request.uploads == ['dep']
+	requests.append(request)
+wire = b''.join(SIZE.pack(len(block)) + block for block in
+	(payload[i:i + BLOCK] for i in range(0, len(payload), BLOCK))) + b'!'
+for request in requests:
+	request.receive(BytesIO(wire), None, False)
+	first = request.targets['dep']
+	assert first.read_bytes() == payload
+	first.unlink()
+for request in requests:
+	assert (request.root / address).samefile(base / 'objects' / address)
+# Upgrading the worker should make existing cache entries available too.
+assert old.samefile(base / 'objects' / old_address)
+manage('remove', legacy.name, True)
+assert not (base / 'objects' / old_address).exists()
+rows, total, _ = manage('list', None, False)
+assert len(rows) == 2
+assert total == sum(row[1] for row in rows) - (base / 'objects' / address).stat().st_blocks * 512
+# Previewing a prune must retain all blocks still owned by the kept checkout.
+rows, remaining, _ = manage('prune', 0, False, keep='b' * 64)
+assert remaining == usage(base / ('b' * 64))
+# Releasing one checkout cannot invalidate the other checkout's reference.
+manage('remove', 'a' * 64, True)
+assert (base / 'objects' / address).samefile(requests[1].root / address)
+manage('prune', 0, True)
+assert not (base / 'objects' / address).exists()
 
 PY
 cd "$tmp/first project"
@@ -69,6 +114,7 @@ ln -s "$tmp/saved" "$object"
 echo damaged > "$base/$id/tree/input"
 restore
 cmp "$tmp/saved" "$object"
+unlink "$tmp/saved"
 # Repeated edits should not retain every version forever.
 for text in second third fourth; do
 	echo "$text" > input
@@ -84,8 +130,17 @@ test -d "$base/$id/tree"
 ln -s "$tmp" "$base/$(printf '%064d' 1)"
 echo safe > "$WORKER/keep"
 cd "$tmp/second"
-echo second > input
-"$distx" run --sync --host test-host true </dev/null
+# A checkout with a different name and mode reuses the first project's bytes.
+cp "$tmp/first project/input" renamed
+chmod +x renamed
+"$distx" run --verbose --sync --host test-host sh -ec 'test -x renamed; echo changed > renamed' \
+	</dev/null 2>"$tmp/log"
+grep -q '0 sent, 0 unchanged, 0 removed, 1 reused by content' "$tmp/log"
+cmp renamed "$base/$id/tree/input"
+test ! -x "$base/$id/tree/input"
+"$distx" run --verbose --sync --host test-host cat renamed </dev/null >"$tmp/result" 2>"$tmp/log"
+cmp renamed "$tmp/result"
+grep -q '0 sent' "$tmp/log"
 python3 - "$distx" "$base/$id/lock" "$id" <<'PY'
 import fcntl
 import subprocess
@@ -97,11 +152,15 @@ with open(sys.argv[2]) as lock:
 		assert result.returncode and b'busy' in result.stdout, result
 PY
 test -e "$base/$id/tree/input"
+set -- "$base/objects/"*
+test "$#" -eq 2
 "$distx" workspace list test-host > "$tmp/list"
 if grep -q second "$tmp/list"; then exit 1; fi
 "$distx" workspace remove test-host "$id" --apply > "$tmp/result"
 grep -q removed "$tmp/result"
 test ! -e "$base/$id"
+test ! -e "$1"
+test ! -e "$2"
 test -e "$WORKER/keep"
 test -e "$tmp/first project/input"
 test -L "$base/$(printf '%064d' 1)"

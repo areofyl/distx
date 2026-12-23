@@ -1,16 +1,14 @@
-"""Verified input blobs private to a locked worker workspace."""
+"""Verified input blobs shared across a worker account, pinned by workspace."""
+from contextlib import nullcontext
 import errno
 import hashlib
 import os
-import re
 import shutil
 import stat
 import sys
 
-from .storage import private_dir
+from .storage import ADDRESS, collect_objects, object_pool, private_dir
 from .transfer import BLOCK, read_exact, receive_blocks
-
-ADDRESS = re.compile(r'(?:b3-)?[0-9a-f]{64}')
 
 # The worker may have no BLAKE3 library. In that case the client also sends
 # a streaming SHA-256 checksum. Bind it to the BLAKE3 address in the stored
@@ -31,13 +29,14 @@ def restore(blob, target, address, size):
 		if not stat.S_ISREG(info.st_mode) or info.st_size != size + (32 if blake else 0):
 			return False
 		digest = hashlib.sha256()
-		with target.open('wb') as dst:
+		with (target.open('wb') if target else nullcontext()) as dst:
 			while size:
 				data = src.read(min(size, BLOCK))
 				if not data:
 					return False
 				digest.update(data)
-				dst.write(data)
+				if dst:
+					dst.write(data)
 				size -= len(data)
 		return src.read(32) == tag(address, digest) if blake else digest.hexdigest() == address
 
@@ -63,6 +62,7 @@ class Incoming:
 
 class Inputs:
 	def __init__(self, project, staging, files, changed):
+		self.workspaces = project.parent
 		self.root = project / 'objects'
 		if changed:
 			private_dir(self.root)
@@ -84,7 +84,17 @@ class Inputs:
 				self.copies[name] = origin
 				continue
 			first[address] = name
-			if not restore(self.root / address, self.targets[name], address, size):
+		if first:
+			# Pin the inode before verification. Removing a different checkout
+			# cannot invalidate our copy, even while this command is running.
+			with object_pool(self.workspaces) as pool:
+				for address in first:
+					try:
+						os.link(pool / address, self.root / address, follow_symlinks=False)
+					except (FileExistsError, FileNotFoundError):
+						pass
+		for address, name in first.items():
+			if not restore(self.root / address, self.targets[name], address, files[name][2]):
 				self.uploads.append(name)
 
 	def receive(self, source, codec, inline):
@@ -98,17 +108,47 @@ class Inputs:
 					sys.exit('distx: input checksum mismatch: ' + name)
 		if (self.uploads or not inline) and source.read(1) != b'!':
 			sys.exit('distx: incomplete workspace transfer')
-		for name in self.uploads:
-			address = self.files[name][0]
-			os.replace(self.staging / address, self.root / address)
+		if self.uploads:
+			self.publish()
 		# A command can rewrite any input. Never hard-link it to an object or sibling.
 		for name, origin in self.copies.items():
 			shutil.copyfile(self.targets[origin], self.targets[name])
+
+	def publish(self):
+		# Never replace a valid object published during the transfer. Pin
+		# collisions temporarily so hashing can run outside the pool lock.
+		conflicts = {}
+		with object_pool(self.workspaces) as pool:
+			for name in self.uploads:
+				address, _, size = self.files[name]
+				blob = self.staging / address
+				try:
+					os.link(blob, pool / address)
+				except FileExistsError:
+					candidate = self.staging / ('existing-' + address)
+					os.link(pool / address, candidate, follow_symlinks=False)
+					conflicts[address] = candidate, size
+				else:
+					os.replace(blob, self.root / address)
+		for address, (candidate, size) in conflicts.items():
+			if restore(candidate, None, address, size):
+				os.replace(candidate, self.root / address)
+			else:
+				# Repair both names atomically without modifying the bad
+				# inode in place. Other workspaces verify their own links.
+				blob = self.staging / address
+				with object_pool(self.workspaces) as pool:
+					os.replace(blob, pool / address)
+					os.link(pool / address, blob)
+					os.replace(blob, self.root / address)
 
 	def trim(self, old):
 		# Keep the current and preceding manifests for short edit/revert cycles.
 		keep = {info[0] for info in self.files.values()}
 		keep.update(info[0] for info, _ in old.values())
-		for address in os.listdir(private_dir(self.root)):
-			if address not in keep and ADDRESS.fullmatch(address):
-				(self.root / address).unlink(missing_ok=True)
+		expired = [name for name in os.listdir(private_dir(self.root))
+			if name not in keep and ADDRESS.fullmatch(name)]
+		for address in expired:
+			(self.root / address).unlink(missing_ok=True)
+		if expired:
+			collect_objects(self.workspaces, expired)
