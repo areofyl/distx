@@ -140,3 +140,14 @@ if grep -q '  out/a$' "$tmp/preview"; then exit 1; fi
 (printf '\000asm'; cat input) | cmp - "$tmp/result"
 "$distx" run "$@" --host example --include out/a cat out/a </dev/null > "$tmp/result"
 cmp out/a "$tmp/result"
+
+# Do not silently forget an input that the command turned into a directory.
+mkdir "$tmp/types"
+cd "$tmp/types"
+printf value > source
+"$distx" run "$@" --sync --host example sh -c 'mv source saved; mkdir source; touch source/generated' </dev/null
+mv source "$tmp/original"
+for attempt in 1 2; do
+	if "$distx" run "$@" --sync --host example true </dev/null 2>"$tmp/log"; then exit 1; fi
+	grep -q 'input changed type on worker: source' "$tmp/log"
+done

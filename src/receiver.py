@@ -162,6 +162,14 @@ def request(line, stack):
 			if stamp(leaf, fd) != record[1]:
 				needed.append(name)
 	removed = old.keys() - files.keys()
+	# Check all removals before changing the tree or acknowledging the manifest.
+	for name in removed:
+		try:
+			mode = destination(name).lstat().st_mode
+		except FileNotFoundError:
+			continue
+		if not stat.S_ISREG(mode):
+			sys.exit('distx: input changed type on worker: ' + name)
 	if profile:
 		timings['validation'] = perf_counter() - start
 	# Known output names let the client advertise delta bases up front.
