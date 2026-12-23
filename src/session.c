@@ -219,7 +219,7 @@ static void serve_session(char *host, int listener, const char *path, int ready)
 	close(channel);
 	waitpid(worker, NULL, 0);
 	if (clean)
-		write(disconnect, "Y", 1);
+		clean = write(disconnect, "Y", 1) == 1;
 	_exit(clean ? 0 : 1);
 }
 
@@ -335,8 +335,10 @@ int worker_session(char *host, int count, char **args, int input, int output) {
 	}
 	if (client >= 0) {
 		close(channel);
-		if (ok)
-			write(client, "K", 1);
+		/* The job already finished. A lost acknowledgement retires the
+		 * session, but must not change the command's exit status. */
+		if (ok && write(client, "K", 1) != 1)
+			fprintf(stderr, "[distx] Session closed after completing the job on %s\n", host);
 		close(client);
 		return ok ? result : 1;
 	}
