@@ -186,7 +186,7 @@ def workspace(manifest, host, flags, output, command, receiver, worker=None, cli
 			proc.stdin.close()
 			threading.Thread(target=forward_input, args=(writer,), daemon=True).start()
 		return receive_outputs(proc, output, verbose or automatic, stamps,
-			client, cache, profile, compress, installed)
+			client, cache, profile, compress, installed, persistent=worker is not None)
 
 def receive_fd(sock, allow_eof=False):
 	tag, fds, _, _ = socket.recv_fds(sock, 1, 1)
@@ -274,7 +274,7 @@ def main(receiver):
 			sys.exit(local_build(sys.argv[2:]))
 		if sys.argv[1] == '--serve':
 			sys.exit(serve(sys.argv[2], receiver))
-		host, flags, output, *command = sys.argv[2:]
-		sys.exit(workspace(int(sys.argv[1]), host, int(flags), output, command, receiver))
+		guard, host, flags, output, *command = sys.argv[2:]
+		sys.exit(workspace(int(sys.argv[1]), host, int(flags), output, command, receiver, client=int(guard)))
 	except (OSError, ValueError, KeyError, zlib.error) as error:
 		sys.exit(f'distx: workspace sync failed: {error}')

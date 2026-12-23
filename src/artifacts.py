@@ -183,7 +183,7 @@ def local_artifacts(candidates, output, cache, verbose, installed=None):
 def report_time(label, seconds):
 	print(f'[distx] {label}: {seconds * 1000:.2f} ms', file=sys.stderr)
 
-def receive_outputs(proc, output, verbose, stamps, client, cache, profile, codec, installed=None):
+def receive_outputs(proc, output, verbose, stamps, client, cache, profile, codec, installed=None, persistent=False):
 	# Stage beside the destination. A failed command or SSH connection must
 	# leave the last successful build untouched.
 	pending = {}
@@ -268,7 +268,7 @@ def receive_outputs(proc, output, verbose, stamps, client, cache, profile, codec
 				break
 			else:
 				sys.exit('distx: invalid build response')
-		if client is None:
+		if not persistent:
 			if proc.stdout.read(1):
 				sys.exit('distx: invalid build output')
 			status = proc.wait() or status

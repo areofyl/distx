@@ -650,7 +650,7 @@ if command -v cargo >/dev/null && command -v rustc >/dev/null; then
 	cmp "$tmp/first" target/debug/distx-example
 fi
 
-if [ "${1:-}" = --connected ]; then
+(
 	# Cancelling the CLI must prevent a late result replacing a local file.
 	printf original > build/cancelled
 	"$distx" run --host test-host --output build/cancelled sh -c '
@@ -673,8 +673,10 @@ if [ "${1:-}" = --connected ]; then
 
 	remote --sync true
 	test "$(cat build/cancelled)" = original
-	grep -q 'persistent workspace worker' "$tmp/log"
-fi
+	if [ "${1:-}" = --connected ]; then
+		grep -q 'persistent workspace worker' "$tmp/log"
+	fi
+)
 
 # Reuse is explicit and limited to consecutive successes on the same worker.
 (

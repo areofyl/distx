@@ -7,6 +7,7 @@
 #include "session.h"
 #include "scan.h"
 
+#include <fcntl.h>
 #include <limits.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -125,12 +126,29 @@ static int process_workspace(char *host, char *args[], unsigned options, char *o
 		perror("workspace manifest");
 		goto done;
 	}
-	char number[32];
+	/* Only the CLI holds the writer. EOF tells an orphaned helper to discard results. */
+	int guard[2];
+	if (pipe(guard) < 0) {
+		perror("workspace pipe");
+		close(fd);
+		goto done;
+	}
+	if (fcntl(guard[1], F_SETFD, FD_CLOEXEC) < 0) {
+		perror("workspace guard");
+		close(guard[0]);
+		close(guard[1]);
+		close(fd);
+		goto done;
+	}
+	char number[32], reader[32];
 	snprintf(number, sizeof(number), "%d", fd);
+	snprintf(reader, sizeof(reader), "%d", guard[0]);
 	char *prefix[] = {
-		"python3", "-I", "-c", sync_helper, number, host, flags, output ? output : ""
+		"python3", "-I", "-c", sync_helper, number, reader, host, flags, output ? output : ""
 	};
 	status = run_helper(args, prefix, sizeof(prefix) / sizeof(*prefix));
+	close(guard[0]);
+	close(guard[1]);
 	close(fd);
 done:
 	fclose(manifest);
