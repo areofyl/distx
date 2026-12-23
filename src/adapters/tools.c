@@ -37,14 +37,15 @@ static bool generated(const char *name, bool directory) {
 const struct tool_hooks tools = {
 	.generated = generated,
 	.plan = plan_command,
-	.help = "\nOptional build tool adapters:\n"
-		"  make, gmake, ninja, cargo build/check/test/run and go build/test sync automatically.\n"
-		"  distx build uses Cargo reports for binaries under target/.\n"
+	.help = "\nOptional build tool adapters (--adapters):\n"
+		"  With run, make, gmake, ninja, cargo build/check/test/run and go build/test sync automatically.\n"
+		"  With build, use Cargo reports and filename hints for libraries and packages.\n"
+		"  Use sync --dry-run --adapters . to preview tool-specific exclusions.\n"
 		"  For cargo build/check, map SSH hosts to remote executables in ~/.distx/cargo.json\n"
 		"  e.g. {\"builder\":\"/opt/cross/bin/cargo\"}. Explicit Cargo paths take priority.\n"
-		"\nRemote C compilation:\n"
+		"\nRemote C compilation with --adapters:\n"
 		"  cc -c file.c -o file.o  Send one source and save the object locally\n"
-		"  make -j12 CC=\"distx run cc\"  Distribute C compilations and link locally\n"
+		"  make -j12 CC=\"distx run --adapters cc\"  Distribute C compilations and link locally\n"
 		"  DISTX_REMOTE_CC  Preprocess locally and use this remote C compiler\n"
 		"  DISTX_REMOTE_CARGO  Override the host mapping for remote cargo build/check\n"
 		"  DISTX_COMPRESS=1 enables zstd for per-file C compilation\n"

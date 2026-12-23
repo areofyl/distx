@@ -105,7 +105,8 @@ build/scheduler.o: src/scheduler.c src/scheduler.h src/process.h src/workspace.h
 build/protocol.o build/worker.o: src/protocol.h
 build/session.o: src/session.c src/session.h src/process.h src/protocol.h src/workspace.h
 
-TEST_CC = ./distx run --verbose cc
+TEST_ADAPTERS_1 = --adapters
+TEST_CC = ./distx run $(TEST_ADAPTERS_$(ADAPTERS)) --verbose cc
 TEST_OBJECTS = .distx-test/main.o .distx-test/1.o .distx-test/2.o .distx-test/3.o \
 	.distx-test/4.o .distx-test/5.o .distx-test/6.o .distx-test/7.o \
 	.distx-test/8.o .distx-test/9.o .distx-test/10.o .distx-test/11.o

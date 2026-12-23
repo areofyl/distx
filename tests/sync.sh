@@ -32,11 +32,11 @@ fi
 printf '%s  %s\n' "$empty" .gitignore "$script" configure \
 	"$abc" 'src/file name.rs' "$zeros" test.c > "$tmp/expected"
 for directory in "$root" "$root/"; do
-	./distx sync --dry-run "$directory" > "$tmp/actual"
+	./distx sync --dry-run --adapters "$directory" > "$tmp/actual"
 	diff -u "$tmp/expected" "$tmp/actual"
 done
 
-./distx sync --dry-run --verbose "$root" > "$tmp/actual" 2> "$tmp/reasons"
+./distx sync --dry-run --adapters --verbose "$root" > "$tmp/actual" 2> "$tmp/reasons"
 cmp "$tmp/expected" "$tmp/actual"
 grep -q 'Skipped "build" (assumed generated' "$tmp/reasons"
 grep -q 'Skipped "src/test.o" (assumed generated' "$tmp/reasons"
@@ -68,7 +68,7 @@ cp ./distx "$project/sub/generator"
 git -C "$project" add -f sub/build sub/target sub/vendor sub/generator
 touch "$project/sub/target/cache" "$project/sub/.env"
 git -C "$project" add -f sub/.env
-./distx sync --dry-run "$project/sub" | cut -c67- > "$tmp/actual"
+./distx sync --dry-run --adapters "$project/sub" | cut -c67- > "$tmp/actual"
 printf '%s\n' build/options.mk generator target/board.c tracked.cache vendor/libfoo.a > "$tmp/expected"
 cmp "$tmp/expected" "$tmp/actual"
 mkdir "$tmp/bin"

@@ -26,7 +26,7 @@ def benchmark(make, jobs, files, hosts):
 	# Give each timed build its own jobserver and prevent a host override.
 	for key in ("MAKEFLAGS", "MFLAGS", "MAKEOVERRIDES", "DISTX_HOST"):
 		env.pop(key, None)
-	cmd = [make, f"-j{jobs}", "benchmark", f"FILES={files}", "TEST_CC=./distx run --verbose cc"]
+	cmd = [make, f"-j{jobs}", "benchmark", f"FILES={files}", "TEST_CC=./distx run --adapters --verbose cc"]
 	cpu_start = cpu_seconds()
 	start = time.monotonic()
 	proc = subprocess.run(cmd, env=env, capture_output=True, text=True)

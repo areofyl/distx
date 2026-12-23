@@ -49,16 +49,24 @@ if [ "$1" = 0 ]; then
 		echo "Unexpected bundled tool adapter" >&2
 		exit 1
 	fi
-	set --
+	if "$distx" run --adapters --host localhost true 2>"$tmp/log"; then exit 1; fi
+	grep -q 'unavailable' "$tmp/log"
 else
-	set -- --generic
+	for flags in '--generic --adapters' '--adapters --generic'; do
+		if "$distx" build $flags --host localhost true 2>"$tmp/log"; then exit 1; fi
+		grep -q 'mutually exclusive' "$tmp/log"
+	done
+	"$distx" sync --dry-run --adapters --exclude omitted . > "$tmp/filtered"
+	test ! -s "$tmp/filtered"
 fi
 
-"$distx" sync --dry-run "$@" --exclude omitted . > "$tmp/preview"
+"$distx" sync --dry-run --exclude omitted . > "$tmp/preview"
+"$distx" sync --dry-run --generic --exclude omitted . > "$tmp/explicit"
+cmp "$tmp/preview" "$tmp/explicit"
 test "$(wc -l < "$tmp/preview")" -eq 2
 grep -q '  build/input.class$' "$tmp/preview"
 grep -q '  target/input.rlib$' "$tmp/preview"
-"$distx" build "$@" --exclude omitted --host example cargo build </dev/null 2>"$tmp/log"
+"$distx" build --exclude omitted --host example cargo build </dev/null 2>"$tmp/log"
 test -x node_modules/result.pyc
 test "$(cat node_modules/result.pyc)" = firstsecond
 test ! -e report.jar
@@ -70,10 +78,10 @@ test ! -e report.jar
 	printf old > input
 	printf new > "$WORKER/replacement"
 	touch -r input "$WORKER/replacement"
-	if "$distx" run "$@" --sync --host example cat input </dev/null 2>"$tmp/log"; then exit 1; fi
+	if "$distx" run --sync --host example cat input </dev/null 2>"$tmp/log"; then exit 1; fi
 	grep -q 'changed during scan: input' "$tmp/log"
 	printf old > input
-	"$distx" run "$@" --sync --host example cat input </dev/null >"$tmp/result"
+	"$distx" run --sync --host example cat input </dev/null >"$tmp/result"
 	cmp input "$tmp/result"
 )
 
@@ -81,8 +89,7 @@ test ! -e report.jar
 multiple_outputs() (
 	mkdir "$tmp/$1"
 	cd "$tmp/$1"
-	shift
-	set -- "$@" --host example --verbose --output bin/tool --output 'lib/a b.a' --output config.h
+	set -- --host example --verbose --output bin/tool --output 'lib/a b.a' --output config.h
 	printf original > config.h
 	"$distx" build "$@" sh -ec '
 		test ! -e config.h
@@ -120,32 +127,32 @@ multiple_outputs() (
 	' </dev/null 2>"$tmp/log"
 	test "$(cat config.h)" = restored
 )
-multiple_outputs once "$@"
+multiple_outputs once
 for option in --output --reuse-output; do
-	if "$distx" run "$@" --host example "$option" a --reuse-output b true </dev/null 2>"$tmp/log"; then exit 1; fi
+	if "$distx" run --host example "$option" a --reuse-output b true </dev/null 2>"$tmp/log"; then exit 1; fi
 	grep -q 'Usage:' "$tmp/log"
 done
-if "$distx" run "$@" --host example --reuse-output a --output b true </dev/null 2>"$tmp/log"; then exit 1; fi
+if "$distx" run --host example --reuse-output a --output b true </dev/null 2>"$tmp/log"; then exit 1; fi
 grep -q 'Usage:' "$tmp/log"
 for path in ./a a/b ../outside; do
-	if "$distx" build "$@" --host example --output a --output "$path" true </dev/null 2>"$tmp/log"; then exit 1; fi
+	if "$distx" build --host example --output a --output "$path" true </dev/null 2>"$tmp/log"; then exit 1; fi
 	grep -Eq '(duplicate output|conflicting output|workspace-relative output)' "$tmp/log"
 done
 
 "$distx" connect example >/dev/null
 trap '"$distx" disconnect example >/dev/null; rm -rf "$tmp"' EXIT
-multiple_outputs connected "$@"
+multiple_outputs connected
 grep -q 'persistent workspace worker' "$tmp/log"
-"$distx" build "$@" --verbose --exclude omitted --host example cargo build </dev/null 2>"$tmp/log"
+"$distx" build --generic --verbose --exclude omitted --host example cargo build </dev/null 2>"$tmp/log"
 grep -q 'persistent workspace worker' "$tmp/log"
 grep -q '0 sent,' "$tmp/log"
 grep -q 'download skipped' "$tmp/log"
 printf changed > target/input.rlib
-"$distx" build "$@" --exclude omitted --host example cargo build </dev/null 2>"$tmp/log"
+"$distx" build --exclude omitted --host example cargo build </dev/null 2>"$tmp/log"
 test "$(cat node_modules/result.pyc)" = changedsecond
-"$distx" build "$@" --exclude omitted --host example --output report.jar cargo build </dev/null
+"$distx" build --exclude omitted --host example --output report.jar cargo build </dev/null
 test "$(cat report.jar)" = metadata
-"$distx" run "$@" --host example --sync cat target/input.rlib </dev/null > "$tmp/result"
+"$distx" run --host example --sync cat target/input.rlib </dev/null > "$tmp/result"
 cmp target/input.rlib "$tmp/result"
 
 # One payload for a hard link and a separate copy with different permissions.
@@ -165,7 +172,7 @@ chmod -x out/c
 printf '\000asmother' > out/d
 SH
 duplicates() {
-	"$distx" build "$@" --verbose --host example sh generate </dev/null 2>"$tmp/log"
+	"$distx" build --verbose --host example sh generate </dev/null 2>"$tmp/log"
 	cmp out/a out/b
 	cmp out/a out/c
 	test -x out/a
@@ -174,38 +181,38 @@ duplicates() {
 	printf '\000asmother' | cmp - out/d
 	(printf '\000asm'; cat input) | cmp - out/a
 }
-duplicates "$@"
+duplicates
 test "$(grep -c '0 bytes transferred for 9 bytes, 9 reused' "$tmp/log")" -eq 2
 test "$(grep -c 'Retrieved .* ([1-9]' "$tmp/log")" -eq 2
 python3 -B -c 'import os; assert len({os.stat("out/"+n).st_ino for n in "abc"}) == 3'
-duplicates "$@"
+duplicates
 test "$(grep -c 'download skipped' "$tmp/log")" -eq 4
 rm out/a
-duplicates "$@"
+duplicates
 grep -q 'Deduplicated out/a from out/b' "$tmp/log"
 grep -q 'Retrieved out/a (0 bytes transferred' "$tmp/log"
 printf newer > input
-duplicates "$@"
+duplicates
 test "$(grep -c 'Deduplicated' "$tmp/log")" -eq 2
 test "$(grep -c 'Retrieved .* ([1-9]' "$tmp/log")" -eq 1
 
 # Editing an installed product must not upload it when switching commands.
 printf personal > out/a
-"$distx" sync --dry-run "$@" . > "$tmp/preview"
+"$distx" sync --dry-run . > "$tmp/preview"
 if grep -q '  out/a$' "$tmp/preview"; then exit 1; fi
-"$distx" run "$@" --host example --sync cat out/a </dev/null > "$tmp/result"
+"$distx" run --host example --sync cat out/a </dev/null > "$tmp/result"
 (printf '\000asm'; cat input) | cmp - "$tmp/result"
-"$distx" run "$@" --host example --include out/a cat out/a </dev/null > "$tmp/result"
+"$distx" run --host example --include out/a cat out/a </dev/null > "$tmp/result"
 cmp out/a "$tmp/result"
 
 # Do not silently forget an input that the command turned into a directory.
 mkdir "$tmp/types"
 cd "$tmp/types"
 printf value > source
-"$distx" run "$@" --sync --host example sh -c 'mv source saved; mkdir source; touch source/generated' </dev/null
+"$distx" run --sync --host example sh -c 'mv source saved; mkdir source; touch source/generated' </dev/null
 mv source "$tmp/original"
 for attempt in 1 2; do
-	if "$distx" run "$@" --sync --host example true </dev/null 2>"$tmp/log"; then exit 1; fi
+	if "$distx" run --sync --host example true </dev/null 2>"$tmp/log"; then exit 1; fi
 	grep -q 'input changed type on worker: source' "$tmp/log"
 done
 
@@ -213,11 +220,11 @@ done
 mkdir "$tmp/history"
 cd "$tmp/history"
 printf 'tool:\n\tprintf ok > tool && chmod +x tool\nother:\n\t@true\n' > Makefile
-"$distx" build "$@" --host example make -j2 </dev/null 2>"$tmp/log"
+"$distx" build --host example make -j2 </dev/null 2>"$tmp/log"
 mv tool "$tmp/original-tool"
-"$distx" build "$@" --host example make -j4 other </dev/null 2>"$tmp/log"
+"$distx" build --host example make -j4 other </dev/null 2>"$tmp/log"
 test ! -e tool
-"$distx" build "$@" --host example make -j4 </dev/null 2>"$tmp/log"
+"$distx" build --host example make -j4 </dev/null 2>"$tmp/log"
 cmp tool "$tmp/original-tool"
 
 # A signal must mean the same thing locally and through the worker.
@@ -225,6 +232,6 @@ mkdir "$tmp/signals"
 cd "$tmp/signals"
 for host in localhost example; do
 	status=0
-	"$distx" run "$@" --sync --host "$host" sh -c 'kill -TERM $$' </dev/null || status=$?
+	"$distx" run --sync --host "$host" sh -c 'kill -TERM $$' </dev/null || status=$?
 	test "$status" -eq 143
 done

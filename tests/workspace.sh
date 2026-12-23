@@ -33,7 +33,7 @@ build_remote() {
 cd "$tmp/project"
 export TEST_BASIS="$PWD/build/delta"
 git init -q
-printf 'ignored\n' > .gitignore
+printf 'ignored\nbuild/\ntarget/\n' > .gitignore
 touch ignored .env
 printf 'all:\n\t@cat "data file"\n\t@echo keep > output\n' > Makefile
 printf first > 'data file'
@@ -59,17 +59,17 @@ EOF
 	trap '"$distx" disconnect test-host >/dev/null; rm -rf "$tmp"' EXIT
 fi
 
-remote make > "$tmp/result"
+remote --adapters make > "$tmp/result"
 test "$(cat "$tmp/result")" = first
 grep -q '3 sent, 0 unchanged' "$tmp/log"
-remote make > "$tmp/result"
+remote --adapters make > "$tmp/result"
 grep -q '0 sent, 3 unchanged' "$tmp/log"
 if [ "${1:-}" = --connected ]; then
 	grep -q 'Reused workspace manifest' "$tmp/log"
 	# A timestamp-only change and an ignored file must leave the digest intact.
 	touch 'data file'
 	echo ignored > ignored
-	remote make > "$tmp/result"
+	remote --adapters make > "$tmp/result"
 	grep -q 'Reused workspace manifest' "$tmp/log"
 	# An independent sync can replace the worker manifest between requests.
 	# The next command should request the full list and execute exactly once.
@@ -80,7 +80,7 @@ if [ "${1:-}" = --connected ]; then
 	remote --sync sh -c 'echo run >> "$HOME/count"'
 	test "$(wc -l < "$WORKER/count")" -eq 1
 	if grep -q 'Reused workspace manifest' "$tmp/log"; then exit 1; fi
-	remote make > "$tmp/result"
+	remote --adapters make > "$tmp/result"
 	grep -q 'Reused workspace manifest' "$tmp/log"
 	# A delta based on an invalidated manifest must also retry before execution.
 	cp "$manifest" "$tmp/manifest"
@@ -112,14 +112,14 @@ if [ "${1:-}" = --connected ]; then
 		export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.excludesFile GIT_CONFIG_VALUE_0="$tmp/excludes"
 		remote --sync sh -c 'test ! -e secret && test "$#" = 2 && test -z "$1" && test "$2" = "x y"' sh '' 'x y'
 	)
-	remote make > "$tmp/result"
+	remote --adapters make > "$tmp/result"
 	test "$(cat "$tmp/result")" = first
 	test "$(wc -l < "$tmp/launches")" -eq 1
 	printf streaming | "$distx" run --host test-host --sync cat > "$tmp/input"
 	test "$(cat "$tmp/input")" = streaming
 fi
 printf other > 'data file'
-remote make > "$tmp/result"
+remote --adapters make > "$tmp/result"
 if grep -q 'Reused workspace manifest' "$tmp/log"; then exit 1; fi
 test "$(cat "$tmp/result")" = other
 grep -q '1 sent, 2 unchanged' "$tmp/log"
@@ -174,7 +174,10 @@ status=0
 test "$status" -eq 23
 cmp "$distx" "$tmp/result"
 printf 'all:\n\t@echo plain\n' > "$WORKER/Makefile"
-remote --no-sync make > "$tmp/result"
+remote make > "$tmp/result"
+test "$(cat "$tmp/result")" = plain
+if grep -q 'Sync:' "$tmp/log"; then exit 1; fi
+remote --adapters --no-sync make > "$tmp/result"
 test "$(cat "$tmp/result")" = plain
 if grep -q 'Sync:' "$tmp/log"; then exit 1; fi
 
@@ -214,10 +217,10 @@ if grep -q 'Sync:' "$tmp/log"; then exit 1; fi
 	cd "$tmp/history"
 	# A name-only suggestion from the previous request must not leak into
 	# generic output discovery on the same persistent connection.
-	build_remote sh -c 'test -e old.jar || echo hint > old.jar'
+	build_remote --adapters sh -c 'test -e old.jar || echo hint > old.jar'
 	test -f old.jar
 	rm old.jar
-	build_remote --generic sh -c 'test -e old.jar || echo hint > old.jar'
+	build_remote sh -c 'test -e old.jar || echo hint > old.jar'
 	test ! -e old.jar
 )
 
@@ -269,7 +272,7 @@ EOF
 	mkdir "$tmp/auto"
 	cd "$tmp/auto"
 	auto() {
-		"$distx" build --verbose --host test-host "$@" >"$tmp/result" 2>"$tmp/log" </dev/null
+		"$distx" build --adapters --verbose --host test-host "$@" >"$tmp/result" 2>"$tmp/log" </dev/null
 	}
 	printf first > input
 	cat > maker <<'EOF'
@@ -568,7 +571,7 @@ done
 printf local > "${TEST_BASIS%/build/delta}/target/debug/second"
 EOF
 chmod +x cargo
-if build_remote ./cargo build; then exit 1; fi
+if build_remote --adapters ./cargo build; then exit 1; fi
 grep -q 'refusing to overwrite unverified local output: target/debug/second' "$tmp/log"
 test ! -e target/debug/first
 test "$(cat target/debug/second)" = local
@@ -602,30 +605,30 @@ esac
 EOF
 chmod +x "$tmp/bin/cargo" "$tmp/bin/cross cargo"
 printf '{"other":"missing"}\n' > "$config"
-test "$(remote cargo check)" = native
+test "$(remote --adapters cargo check)" = native
 printf '{"test-host":"%s/bin/cross cargo"}\n' "$tmp" > "$config"
 # Discovery leaves even Cargo's reported binaries on the worker.
-"$distx" build --report-only --host test-host cargo build --release </dev/null >"$tmp/result" 2>"$tmp/log"
+"$distx" build --adapters --report-only --host test-host cargo build --release </dev/null >"$tmp/result" 2>"$tmp/log"
 grep -q 'compiler-artifact' "$tmp/result"
 grep -qxF '[distx] Created target/arm64/release/example' "$tmp/log"
 test ! -e target/arm64/release/example
-remote cargo build --release > "$tmp/result"
+remote --adapters cargo build --release > "$tmp/result"
 grep -q 'compiler-artifact' "$tmp/result"
 test ! -e target/arm64/release/example
-"$distx" build --host test-host cargo build --release </dev/null >"$tmp/result" 2>"$tmp/log"
+"$distx" build --adapters --host test-host cargo build --release </dev/null >"$tmp/result" 2>"$tmp/log"
 test "$(cat target/arm64/release/example)" = cross
-test "$(remote cargo check 'two words')" = 'two words'
-test "$(remote "$tmp/bin/cargo" check)" = native
-test "$(remote cargo run)" = native
-test "$("$distx" run --host localhost cargo check)" = native
-test "$(DISTX_REMOTE_CARGO=cargo remote cargo check)" = native
+test "$(remote --adapters cargo check 'two words')" = 'two words'
+test "$(remote --adapters "$tmp/bin/cargo" check)" = native
+test "$(remote --adapters cargo run)" = native
+test "$("$distx" run --adapters --host localhost cargo check)" = native
+test "$(DISTX_REMOTE_CARGO=cargo remote --adapters cargo check)" = native
 printf '{\n' > "$config"
-test "$(remote --generic --sync cargo check)" = native
-test "$(build_remote --generic cargo build --release)" = native
-if remote cargo check; then exit 1; fi
+test "$(remote --sync cargo check)" = native
+test "$(build_remote cargo build --release)" = native
+if remote --adapters cargo check; then exit 1; fi
 grep -q 'cargo.json' "$tmp/log"
 printf '{"test-host":null}\n' > "$config"
-if remote cargo check; then exit 1; fi
+if remote --adapters cargo check; then exit 1; fi
 grep -q 'cargo.json' "$tmp/log"
 if [ "${1:-}" = --connected ]; then
 	grep -q 'persistent workspace worker' "$tmp/log"
@@ -637,16 +640,16 @@ if command -v cargo >/dev/null && command -v rustc >/dev/null; then
 	mkdir src
 	printf '[package]\nname = "distx-example"\nversion = "0.1.0"\nedition = "2021"\n' > Cargo.toml
 	printf 'fn main() { println!("returned"); }\n' > src/main.rs
-	build_remote cargo build --offline
+	build_remote --adapters cargo build --offline
 	test "$(target/debug/distx-example)" = returned
-	build_remote cargo build --offline
+	build_remote --adapters cargo build --offline
 	grep -q 'Unchanged target/debug/distx-example' "$tmp/log"
 	if [ "${1:-}" = --connected ]; then
-		build_remote cargo build --offline
+		build_remote --adapters cargo build --offline
 		grep -q 'Reused worker chunk signatures for target/debug/distx-example' "$tmp/log"
 	fi
 	mv target/debug/distx-example "$tmp/first"
-	build_remote cargo build --offline
+	build_remote --adapters cargo build --offline
 	cmp "$tmp/first" target/debug/distx-example
 fi
 
@@ -685,7 +688,7 @@ fi
 	printf 'all:\n\t@echo ran\n\t@cat input.h > result\n' > Makefile
 	printf first > input.h
 	build_result() {
-		remote --reuse-output result make "$@" > "$tmp/result"
+		remote --adapters --reuse-output result make "$@" > "$tmp/result"
 		test "$(cat "$tmp/result")" = ran
 		cmp input.h result
 	}

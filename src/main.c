@@ -16,13 +16,19 @@
 #include <string.h>
 #include <unistd.h>
 
+#if DISTX_ADAPTERS
+#define MODE_OPTIONS "[--generic|--adapters]"
+#else
+#define MODE_OPTIONS "[--generic]"
+#endif
+
 static int usage(const char *program) {
-	fprintf(stderr, "Usage: %s run [filters] [--generic] [--verbose] [--profile] [--sync|--no-sync] [--output <path> ...|--reuse-output <path>] [--host <host>] <command> [args...]\n", program);
-	fprintf(stderr, "       %s build [filters] [--generic] [--verbose] [--profile] [--report-only|--output <path> ...] [--host <host>] <command> [args...]\n", program);
+	fprintf(stderr, "Usage: %s run [filters] " MODE_OPTIONS " [--verbose] [--profile] [--sync|--no-sync] [--output <path> ...|--reuse-output <path>] [--host <host>] <command> [args...]\n", program);
+	fprintf(stderr, "       %s build [filters] " MODE_OPTIONS " [--verbose] [--profile] [--report-only|--output <path> ...] [--host <host>] <command> [args...]\n", program);
 	fprintf(stderr, "       %s connect|disconnect <host>\n", program);
 	fprintf(stderr, "       %s exec <host> <command> [args...]\n", program);
 	fprintf(stderr, "       %s ping <host> [-c count]\n", program);
-	fprintf(stderr, "       %s sync --dry-run [--generic] [--verbose] [filters] <directory>\n", program);
+	fprintf(stderr, "       %s sync --dry-run " MODE_OPTIONS " [--verbose] [filters] <directory>\n", program);
 	fprintf(stderr, "       %s workspace list|remove|prune|limit <host> [options]\n", program);
 	fprintf(stderr, "       %s worker\n", program);
 	return 1;
@@ -30,21 +36,21 @@ static int usage(const char *program) {
 
 int main(int argc, char *argv[]) {
 	if (argc == 2 && strcmp(argv[1], "--help") == 0) {
-		puts("Usage: distx run [filters] [--generic] [--verbose] [--profile] [--sync|--no-sync] [--output <path> ...|--reuse-output <path>] [--host <host>] <command> [args...]\n"
-			"       distx build [filters] [--generic] [--verbose] [--profile] [--report-only|--output <path> ...] [--host <host>] <command> [args...]\n"
+		puts("Usage: distx run [filters] " MODE_OPTIONS " [--verbose] [--profile] [--sync|--no-sync] [--output <path> ...|--reuse-output <path>] [--host <host>] <command> [args...]\n"
+			"       distx build [filters] " MODE_OPTIONS " [--verbose] [--profile] [--report-only|--output <path> ...] [--host <host>] <command> [args...]\n"
 			"       distx connect|disconnect <host>\n"
 			"       distx exec <host> <command> [args...]\n"
 			"       distx ping <host> [-c count]\n"
-			"       distx sync --dry-run [--generic] [--verbose] [filters] <directory>\n"
+			"       distx sync --dry-run " MODE_OPTIONS " [--verbose] [filters] <directory>\n"
 			"       distx workspace list <host>\n"
 			"       distx workspace remove <host> <id> [--apply]\n"
 			"       distx workspace prune <host> --max-mib <size> [--apply]\n"
 			"       distx workspace limit <host> <MiB|off> [--apply]\n"
 			"       distx worker\n"
 			"\nCommands:\n"
-			"  run        Schedule one command. Workspace files stay remote unless --output is used.\n"
+			"  run        Run a command directly. Use --sync to send the project first.\n"
 			"  build      Run any command and return likely build products from the worker\n"
-			"             Looks for executables, libraries and packages. Requires Python 3.\n"
+			"             Detects executables. Use --output for other files. Requires Python 3.\n"
 			"             Remote builds sync the project first.\n"
 			"  connect    Reuse SSH workers for workspace builds, exec and ping\n"
 			"  disconnect Close the session after the current command\n"
@@ -62,8 +68,11 @@ int main(int argc, char *argv[]) {
 			"  --host <host>  Run via SSH or use localhost to run locally\n"
 			"  --sync         Sync the current directory before any remote command\n"
 			"  --no-sync      Run directly without workspace sync or adapters\n"
-			"  --generic      Bypass tool adapters and filename guesses. May include more files.\n"
-			"                 Preview with sync --dry-run --generic . before sending a workspace.\n"
+			"  --generic      Use generic mode (default). Tool names do not trigger sync.\n"
+			"                 Generated files may be included. Preview with sync --dry-run .\n"
+#if DISTX_ADAPTERS
+			"  --adapters     Enable tool-specific syncing, compiler handling and output detection.\n"
+#endif
 			"  --tracked      Only send files in the Git index, using their working copies\n"
 			"  --include PATH Only send named files or trees, including generated inputs (repeatable)\n"
 			"  --exclude PATH Omit a file or tree, even if tracked or included (repeatable)\n"
@@ -139,10 +148,11 @@ int main(int argc, char *argv[]) {
 	if (argc < 3 || (!preview && !build && strcmp(argv[1], "run") != 0))
 		return usage(argv[0]);
 
-	unsigned flags = DISTX_ADAPTERS ? 0 : WORKSPACE_GENERIC;
+	enum { DEFAULT_MODE, GENERIC_MODE, ADAPTER_MODE } mode = DEFAULT_MODE;
+	unsigned flags = 0;
 	enum sync_mode sync = build ? SYNC_BUILD : SYNC_AUTO;
 	char *host = NULL;
-	struct selection files = {.generic = !DISTX_ADAPTERS};
+	struct selection files = {0};
 	int i = preview ? 3 : 2;
 	while (i < argc) {
 		if (!strcmp(argv[i], "--tracked")) {
@@ -156,9 +166,17 @@ int main(int argc, char *argv[]) {
 			flags |= WORKSPACE_VERBOSE;
 			files.verbose = true;
 			i++;
-		} else if (!strcmp(argv[i], "--generic")) {
-			flags |= WORKSPACE_GENERIC;
-			files.generic = true;
+		} else if (!strcmp(argv[i], "--generic") || !strcmp(argv[i], "--adapters")) {
+			bool adapters = !strcmp(argv[i], "--adapters");
+			if (adapters && !DISTX_ADAPTERS) {
+				fprintf(stderr, "distx: --adapters unavailable in this generic-only build\n");
+				return 1;
+			}
+			if (mode != DEFAULT_MODE && adapters != (mode == ADAPTER_MODE)) {
+				fprintf(stderr, "distx: --generic and --adapters are mutually exclusive\n");
+				return 1;
+			}
+			mode = adapters ? ADAPTER_MODE : GENERIC_MODE;
 			i++;
 		} else if (preview) {
 			break;
@@ -199,6 +217,10 @@ int main(int argc, char *argv[]) {
 			break;
 		}
 	}
+	/* The scanner, scheduler and embedded workspace helper must agree. */
+	files.generic = mode != ADAPTER_MODE;
+	if (files.generic)
+		flags |= WORKSPACE_GENERIC;
 	if (preview) {
 		int status = i + 1 == argc ? preview_workspace(argv[i], &files) : usage(argv[0]);
 		free(files.rules);
