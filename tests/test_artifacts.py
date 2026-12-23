@@ -1,11 +1,13 @@
 """Client publication and ownership tests with an isolated project and home."""
+from io import BytesIO
 import os
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from src.artifacts import InstalledOutputs, artifact_stamp, publish
+from src.artifacts import InstalledOutputs, artifact_stamp, publish, receive_outputs
 
 class Publication(unittest.TestCase):
 	def setUp(self):
@@ -49,3 +51,29 @@ class Publication(unittest.TestCase):
 		self.assertFalse(Path('last').exists())
 		self.assertEqual(set(self.records().stamps), {'old'})
 		self.assertFalse(list(Path('.').glob('*.old')))
+
+	def test_explicit_batch_rollback(self):
+		Path('old').write_text('original')
+		stamps = {'old': artifact_stamp(os.lstat('old'))}
+		Path('first').write_text('replacement')
+		Path('second').write_text('another')
+		link = os.link
+		def full(src, dst, **kwargs):
+			if dst == 'new':
+				raise OSError(28, 'simulated disk full')
+			link(src, dst, **kwargs)
+		with patch.object(os, 'link', full), self.assertRaises(OSError):
+			publish({'old': 'first', 'new': 'second'}, stamps, None, None)
+		self.assertEqual(Path('old').read_text(), 'original')
+		self.assertFalse(Path('new').exists())
+		self.assertFalse(list(Path('.').glob('*.old')))
+
+	def test_incomplete_explicit_batch(self):
+		Path('one').write_text('original')
+		stamps = {'one': artifact_stamp(os.lstat('one'))}
+		wire = BytesIO(b'["unchanged","one"]\n["done",0,null,null]\n')
+		with self.assertRaisesRegex(SystemExit, 'missing build output: two'):
+			receive_outputs(SimpleNamespace(stdout=wire), {'one', 'two'}, False, stamps,
+				None, None, False, None, persistent=True)
+		self.assertEqual(Path('one').read_text(), 'original')
+		self.assertFalse(Path('two').exists())

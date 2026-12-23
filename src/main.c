@@ -17,8 +17,8 @@
 #include <unistd.h>
 
 static int usage(const char *program) {
-	fprintf(stderr, "Usage: %s run [filters] [--generic] [--verbose] [--profile] [--sync|--no-sync] [--output <path>|--reuse-output <path>] [--host <host>] <command> [args...]\n", program);
-	fprintf(stderr, "       %s build [filters] [--generic] [--verbose] [--profile] [--report-only|--output <path>] [--host <host>] <command> [args...]\n", program);
+	fprintf(stderr, "Usage: %s run [filters] [--generic] [--verbose] [--profile] [--sync|--no-sync] [--output <path> ...|--reuse-output <path>] [--host <host>] <command> [args...]\n", program);
+	fprintf(stderr, "       %s build [filters] [--generic] [--verbose] [--profile] [--report-only|--output <path> ...] [--host <host>] <command> [args...]\n", program);
 	fprintf(stderr, "       %s connect|disconnect <host>\n", program);
 	fprintf(stderr, "       %s exec <host> <command> [args...]\n", program);
 	fprintf(stderr, "       %s ping <host> [-c count]\n", program);
@@ -30,8 +30,8 @@ static int usage(const char *program) {
 
 int main(int argc, char *argv[]) {
 	if (argc == 2 && strcmp(argv[1], "--help") == 0) {
-		puts("Usage: distx run [filters] [--generic] [--verbose] [--profile] [--sync|--no-sync] [--output <path>|--reuse-output <path>] [--host <host>] <command> [args...]\n"
-			"       distx build [filters] [--generic] [--verbose] [--profile] [--report-only|--output <path>] [--host <host>] <command> [args...]\n"
+		puts("Usage: distx run [filters] [--generic] [--verbose] [--profile] [--sync|--no-sync] [--output <path> ...|--reuse-output <path>] [--host <host>] <command> [args...]\n"
+			"       distx build [filters] [--generic] [--verbose] [--profile] [--report-only|--output <path> ...] [--host <host>] <command> [args...]\n"
 			"       distx connect|disconnect <host>\n"
 			"       distx exec <host> <command> [args...]\n"
 			"       distx ping <host> [-c count]\n"
@@ -69,8 +69,8 @@ int main(int argc, char *argv[]) {
 			"  --exclude PATH Omit a file or tree, even if tracked or included (repeatable)\n"
 			"                 Filters imply sync. Use relative paths. Git ignores and private exclusions still apply.\n"
 			"  --report-only  With build, list regular file changes without downloading anything\n"
-			"  --output <path>  Sync and return only this workspace-relative file after success\n"
-			"  --reuse-output <path>  Like --output, but a connected worker may skip a repeated build\n"
+			"  --output <path>  Return a workspace-relative file after success (repeatable)\n"
+			"  --reuse-output <path>  One output only. A connected worker may skip a repeated build\n"
 			"                 Use only for deterministic outputs controlled by the command and synced files.\n"
 			"                 Use --output when external dependencies or the toolchain can change.\n"
 			"                 A hit skips all side effects and does not replay stdout or stderr.\n"
@@ -142,7 +142,6 @@ int main(int argc, char *argv[]) {
 	unsigned flags = DISTX_ADAPTERS ? 0 : WORKSPACE_GENERIC;
 	enum sync_mode sync = build ? SYNC_BUILD : SYNC_AUTO;
 	char *host = NULL;
-	char *output = NULL;
 	struct selection files = {.generic = !DISTX_ADAPTERS};
 	int i = preview ? 3 : 2;
 	while (i < argc) {
@@ -168,18 +167,25 @@ int main(int argc, char *argv[]) {
 				return usage(argv[0]);
 			sync = !strcmp(argv[i++], "--sync") ? SYNC_ON : SYNC_OFF;
 		} else if (build && !strcmp(argv[i], "--report-only")) {
-			if (sync != SYNC_BUILD || output)
+			if (sync != SYNC_BUILD || files.output_count)
 				return usage(argv[0]);
 			sync = SYNC_DISCOVER;
 			i++;
 		} else if (!strcmp(argv[i], "--output") || !strcmp(argv[i], "--reuse-output")) {
-			if (build && (sync != SYNC_BUILD || !strcmp(argv[i], "--reuse-output")))
+			bool reuse = !strcmp(argv[i], "--reuse-output");
+			if ((build && (sync != SYNC_BUILD || reuse)) || (flags & WORKSPACE_REUSE) ||
+				(reuse && files.output_count) || i + 1 >= argc || !*argv[i + 1] || *argv[i + 1] == '-')
 				return usage(argv[0]);
-			if (output || i + 1 >= argc || !argv[i + 1][0] || argv[i + 1][0] == '-')
-				return usage(argv[0]);
-			if (!strcmp(argv[i], "--reuse-output"))
+			if (reuse)
 				flags |= WORKSPACE_REUSE;
-			output = argv[i + 1];
+			if (!files.outputs) {
+				files.outputs = calloc((size_t)argc / 2, sizeof(*files.outputs));
+				if (!files.outputs) {
+					perror("output paths");
+					return 1;
+				}
+			}
+			files.outputs[files.output_count++] = argv[i + 1];
 			i += 2;
 		} else if (strcmp(argv[i], "--profile") == 0) {
 			enable_profiling();
@@ -198,13 +204,14 @@ int main(int argc, char *argv[]) {
 		free(files.rules);
 		return status;
 	}
-	bool filtered = files.count || files.tracked_only;
-	if (i == argc || ((filtered || output) && sync == SYNC_OFF))
+	bool filtered = files.count || files.tracked_only || files.output_count;
+	if (i == argc || (filtered && sync == SYNC_OFF))
 		return usage(argv[0]);
 
-	if ((build && output) || (filtered && sync == SYNC_AUTO))
+	if ((build && files.output_count) || (filtered && sync == SYNC_AUTO))
 		sync = SYNC_ON;
-	int status = run_job(host, &argv[i], argc - i, flags, sync, output, &files);
+	int status = run_job(host, &argv[i], argc - i, flags, sync, &files);
+	free(files.outputs);
 	free(files.rules);
 	return status;
 }

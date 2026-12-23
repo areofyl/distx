@@ -33,7 +33,7 @@ def workspace_key():
 
 def read_manifest(fd):
 	with os.fdopen(fd, 'rb') as stream:
-		files = json.loads(os.fsdecode(stream.read()))
+		outputs, files = json.loads(os.fsdecode(stream.read()))
 	identities, inputs = {}, set()
 	for name, info in files.items():
 		dev, ino, mode, sec, ns, csec, cns, selected = info.pop()
@@ -43,7 +43,7 @@ def read_manifest(fd):
 				info[0] = fingerprint(f)
 		if selected:
 			inputs.add(name)
-	return files, identities, inputs
+	return files, identities, inputs, outputs
 
 def forward_input(fd):
 	try:
@@ -61,18 +61,24 @@ def forward_input(fd):
 def ssh_command(host, receiver):
 	return ['ssh', '-T', '--', host, 'python3 -I -c ' + shlex.quote(receiver)]
 
-def workspace(manifest, host, flags, output, command, receiver, worker=None, client=None, cache=None):
+def workspace(manifest, host, flags, command, receiver, worker=None, client=None, cache=None):
 	verbose = bool(flags & 1)
 	profile = bool(flags & 2)
 	discover = bool(flags & 8)
 	generic = adapters is None or bool(flags & 32)
 	if profile:
 		start = perf_counter()
-	files, identities, inputs = read_manifest(manifest)
-	if output:
-		output = str(output_path(output))
-		files.pop(output, None)
-		known, stamps = local_artifacts([output], output, cache, verbose)
+	files, identities, inputs, paths = read_manifest(manifest)
+	outputs = [str(output_path(name)) for name in paths]
+	requested = set(outputs)
+	if outputs:
+		if len(requested) != len(outputs):
+			sys.exit('distx: duplicate output path')
+		for name in outputs:
+			if any(str(parent) in requested for parent in Path(name).parents):
+				sys.exit('distx: conflicting output paths: ' + name)
+			files.pop(name, None)
+		known, stamps = local_artifacts(outputs, requested, cache, verbose)
 	automatic = bool(flags & 16)
 	key = workspace_key()
 	# Previously returned binaries in the project root must not be uploaded
@@ -90,10 +96,10 @@ def workspace(manifest, host, flags, output, command, receiver, worker=None, cli
 		if verbose and worker is not None:
 			print('[distx] Transport: persistent workspace worker', file=sys.stderr)
 		version = hashlib.sha256(receiver.encode()).hexdigest() if worker is not None else ''
-		# Only skip the follow-up when we already know the output path and
+		# Only skip the follow-up when we already know the output paths and
 		# the command has no input. Redirected files keep their normal framing.
 		inline = None
-		if worker is not None and output and (os.isatty(0) or os.path.samestat(
+		if worker is not None and outputs and (os.isatty(0) or os.path.samestat(
 				os.fstat(0), os.stat(os.devnull))):
 			inline = known
 		update = files
@@ -113,7 +119,7 @@ def workspace(manifest, host, flags, output, command, receiver, worker=None, cli
 				return 1
 			if reuse and adapters.force_build(command):
 				reuse = False
-		header = [key, update, command, output, parser, compress, version, inline, profile, reuse, kib,
+		header = [key, update, command, outputs, parser, compress, version, inline, profile, reuse, kib,
 			discover, automatic and not parser, generic]
 		proc.stdin.write(json.dumps(header).encode() + b'\n')
 		if worker is not None:
@@ -138,8 +144,8 @@ def workspace(manifest, host, flags, output, command, receiver, worker=None, cli
 		if verbose:
 			print(f'[distx] Full-file compression: {compress or "off"}', file=sys.stderr)
 		if inline is None:
-			if not output:
-				known, stamps = local_artifacts(candidates, output, cache, verbose, installed)
+			if not outputs:
+				known, stamps = local_artifacts(candidates, requested, cache, verbose, installed)
 			proc.stdin.write(json.dumps(known).encode() + b'\n')
 		sent = 0
 		for name in needed:
@@ -185,7 +191,7 @@ def workspace(manifest, host, flags, output, command, receiver, worker=None, cli
 			writer = os.dup(proc.stdin.fileno())
 			proc.stdin.close()
 			threading.Thread(target=forward_input, args=(writer,), daemon=True).start()
-		return receive_outputs(proc, output, verbose or automatic, stamps,
+		return receive_outputs(proc, requested, verbose or automatic, stamps,
 			client, cache, profile, compress, installed, persistent=worker is not None)
 
 def receive_fd(sock, allow_eof=False):
@@ -206,7 +212,7 @@ def local_request(client, host, worker, cache, receiver):
 	with client.makefile('rb') as stream:
 		mask, flags, size = stream.readline().split()
 		fields = read_exact(stream, int(size)).split(b'\0')
-	cwd, output, *fields = fields
+	cwd, *fields = fields
 	end = fields.index(b'')
 	if len(fields) < end + 3 or fields[-1]:
 		raise ValueError('truncated workspace request')
@@ -215,7 +221,7 @@ def local_request(client, host, worker, cache, receiver):
 	os.environb.clear()
 	os.environb.update(entry.split(b'=', 1) for entry in fields[:end])
 	command = [os.fsdecode(arg) for arg in fields[end+1:-1]]
-	return workspace(manifest, host, int(flags), os.fsdecode(output), command, receiver, worker, client, cache)
+	return workspace(manifest, host, int(flags), command, receiver, worker, client, cache)
 
 def serve(host, receiver):
 	cache = ArtifactCache()
@@ -256,7 +262,7 @@ def main(receiver):
 	try:
 		if sys.argv[1] == '--preview':
 			os.chdir(sys.argv[2])
-			files, _, selected = read_manifest(0)
+			files, _, selected, _ = read_manifest(0)
 			InstalledOutputs(workspace_key(), files, selected)
 			for name, info in files.items():
 				print(info[0], name, sep='  ')
@@ -274,7 +280,7 @@ def main(receiver):
 			sys.exit(local_build(sys.argv[2:]))
 		if sys.argv[1] == '--serve':
 			sys.exit(serve(sys.argv[2], receiver))
-		guard, host, flags, output, *command = sys.argv[2:]
-		sys.exit(workspace(int(sys.argv[1]), host, int(flags), output, command, receiver, client=int(guard)))
+		guard, host, flags, *command = sys.argv[2:]
+		sys.exit(workspace(int(sys.argv[1]), host, int(flags), command, receiver, client=int(guard)))
 	except (OSError, ValueError, KeyError, zlib.error) as error:
 		sys.exit(f'distx: workspace sync failed: {error}')

@@ -77,8 +77,65 @@ test ! -e report.jar
 	cmp input "$tmp/result"
 )
 
+# Explicit batches use the same protocol with and without a persistent worker.
+multiple_outputs() (
+	mkdir "$tmp/$1"
+	cd "$tmp/$1"
+	shift
+	set -- "$@" --host example --verbose --output bin/tool --output 'lib/a b.a' --output config.h
+	printf original > config.h
+	"$distx" build "$@" sh -ec '
+		test ! -e config.h
+		mkdir -p bin lib
+		printf first > bin/tool
+		chmod +x bin/tool
+		cp bin/tool "lib/a b.a"
+		printf header > config.h
+		cp bin/tool unrequested
+	' </dev/null 2>"$tmp/log"
+	test -x bin/tool
+	test "$(cat config.h)" = header
+	test ! -e unrequested
+	cmp bin/tool 'lib/a b.a'
+	grep -q 'Deduplicated lib/a b.a from bin/tool' "$tmp/log"
+	"$distx" run "$@" sh -c 'printf second > config.h' </dev/null 2>"$tmp/log"
+	grep -q '0 sent,' "$tmp/log"
+	test "$(grep -c 'download skipped' "$tmp/log")" -eq 2
+	test "$(cat config.h)" = second
+	if "$distx" build "$@" --output missing sh -c 'echo late > bin/tool' </dev/null 2>"$tmp/log"; then
+		exit 1
+	fi
+	grep -q 'missing or unsafe output: missing' "$tmp/log"
+	test "$(cat bin/tool)" = first
+	status=0
+	"$distx" run "$@" sh -c 'echo bad > bin/tool; echo bad > config.h; exit 23' </dev/null 2>"$tmp/log" || status=$?
+	test "$status" -eq 23
+	test "$(cat bin/tool)" = first
+	test "$(cat config.h)" = second
+	"$distx" run "$@" sh -ec '
+		test ! -e bin/tool
+		test ! -e config.h
+		cp "lib/a b.a" bin/tool
+		printf restored > config.h
+	' </dev/null 2>"$tmp/log"
+	test "$(cat config.h)" = restored
+)
+multiple_outputs once "$@"
+for option in --output --reuse-output; do
+	if "$distx" run "$@" --host example "$option" a --reuse-output b true </dev/null 2>"$tmp/log"; then exit 1; fi
+	grep -q 'Usage:' "$tmp/log"
+done
+if "$distx" run "$@" --host example --reuse-output a --output b true </dev/null 2>"$tmp/log"; then exit 1; fi
+grep -q 'Usage:' "$tmp/log"
+for path in ./a a/b ../outside; do
+	if "$distx" build "$@" --host example --output a --output "$path" true </dev/null 2>"$tmp/log"; then exit 1; fi
+	grep -Eq '(duplicate output|conflicting output|workspace-relative output)' "$tmp/log"
+done
+
 "$distx" connect example >/dev/null
 trap '"$distx" disconnect example >/dev/null; rm -rf "$tmp"' EXIT
+multiple_outputs connected "$@"
+grep -q 'persistent workspace worker' "$tmp/log"
 "$distx" build "$@" --verbose --exclude omitted --host example cargo build </dev/null 2>"$tmp/log"
 grep -q 'persistent workspace worker' "$tmp/log"
 grep -q '0 sent,' "$tmp/log"

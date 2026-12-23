@@ -28,7 +28,7 @@ _Noreturn void exec_workspace_worker(char *host) {
 
 /* Keep local invocation data off the SSH connection. NUL separators preserve
  * empty arguments, whitespace and newlines. Keep the socket open until done. */
-static int connected_workspace(int fd, char *args[], const char *flags, char *output) {
+static int connected_workspace(int fd, char *args[], const char *flags) {
 	extern char **environ;
 	char cwd[PATH_MAX];
 	FILE *request = fdopen(fd, "w");
@@ -42,14 +42,12 @@ static int connected_workspace(int fd, char *args[], const char *flags, char *ou
 	}
 	mode_t mask = umask(0);
 	umask(mask);
-	if (!output)
-		output = "";
-	size_t size = strlen(cwd) + strlen(output) + 3;
+	size_t size = strlen(cwd) + 2;
 	for (char **entry = environ; *entry; entry++)
 		size += strlen(*entry) + 1;
 	for (char **arg = args; *arg; arg++)
 		size += strlen(*arg) + 1;
-	fprintf(request, "%u %s %zu\n%s%c%s%c", (unsigned)mask, flags, size, cwd, 0, output, 0);
+	fprintf(request, "%u %s %zu\n%s%c", (unsigned)mask, flags, size, cwd, 0);
 	for (char **entry = environ; *entry; entry++)
 		fprintf(request, "%s%c", *entry, 0);
 	fputc(0, request);
@@ -81,7 +79,7 @@ static int run_helper(char *args[], char *prefix[], size_t start) {
 	return status;
 }
 
-static int process_workspace(char *host, char *args[], unsigned options, char *output, struct selection *files) {
+static int process_workspace(char *host, char *args[], unsigned options, struct selection *files) {
 	FILE *manifest = tmpfile();
 	if (!manifest) {
 		perror("workspace manifest");
@@ -107,13 +105,13 @@ static int process_workspace(char *host, char *args[], unsigned options, char *o
 		S_ISFIFO(input.st_mode) || S_ISSOCK(input.st_mode);
 	if (!streaming) {
 		double start = now_ms();
-		/* Require a helper that understands generic file selection. */
+		/* Require a helper that understands the current manifest format. */
 		int session = open_workspace(host, fileno(manifest), WORKSPACE_REQUEST);
 		if (session != -1) {
 			if (session < 0)
 				perror("workspace descriptors");
 			else
-				status = connected_workspace(session, args, flags, output);
+				status = connected_workspace(session, args, flags);
 			if (profiling())
 				report_time("Workspace helper", start);
 			goto done;
@@ -144,7 +142,7 @@ static int process_workspace(char *host, char *args[], unsigned options, char *o
 	snprintf(number, sizeof(number), "%d", fd);
 	snprintf(reader, sizeof(reader), "%d", guard[0]);
 	char *prefix[] = {
-		"python3", "-I", "-c", sync_helper, number, reader, host, flags, output ? output : ""
+		"python3", "-I", "-c", sync_helper, number, reader, host, flags
 	};
 	status = run_helper(args, prefix, sizeof(prefix) / sizeof(*prefix));
 	close(guard[0]);
@@ -177,7 +175,7 @@ int preview_workspace(const char *directory, struct selection *files) {
 	return status;
 }
 
-int run_workspace(char *host, char *args[], unsigned flags, char *output, struct selection *files) {
+int run_workspace(char *host, char *args[], unsigned flags, struct selection *files) {
 	char path[PATH_MAX];
 	struct stat cwd, home;
 	const char *dir = getenv("HOME");
@@ -200,5 +198,5 @@ int run_workspace(char *host, char *args[], unsigned flags, char *output, struct
 		char *prefix[] = {"python3", "-I", "-c", sync_helper, "--local"};
 		return run_helper(args, prefix, sizeof(prefix) / sizeof(*prefix));
 	}
-	return process_workspace(host, args, flags, output, files);
+	return process_workspace(host, args, flags, files);
 }

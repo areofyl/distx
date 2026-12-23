@@ -110,7 +110,7 @@ def request(line, stack):
 		with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), 'rb') as f:
 			return fingerprint(f) == local[2] and stamp(path) == info
 
-	(key, files, command, output, parser, compress, version, local_outputs,
+	(key, files, command, requested, parser, compress, version, local_outputs,
 		profile, reuse, kib, discover, automatic, generic) = json.loads(line)
 	tools = None if generic else adapters
 	timings = dict(snapshot=0, check=0, chunks=0, compression=0) if profile else None
@@ -187,7 +187,7 @@ def request(line, stack):
 	if profile:
 		timings['validation'] = perf_counter() - start
 	# Known output names let the client advertise delta bases up front.
-	candidates = [output] if output else []
+	candidates = requested
 	if parser and (not tools or parser not in tools.PARSERS):
 		sys.exit('distx: unsupported output parser')
 	parse = tools.PARSERS[parser] if parser else None
@@ -247,7 +247,8 @@ def request(line, stack):
 	# Only the immediately preceding successful request can be reused. The
 	# caller promises that the command and synced files cover its inputs.
 	result_key = None
-	if reuse and persistent and inline and output:
+	if reuse and persistent and inline and len(requested) == 1:
+		output = requested[0]
 		result_key = (manifest_cache[:3], command, output)
 		local = local_outputs.get(output)
 		if (not needed and not removed and local and last_result and last_result[0] == result_key
@@ -302,7 +303,7 @@ def request(line, stack):
 		sys.stdout.buffer.flush()
 
 	result = None
-	artifacts = {output} if output else set()
+	artifacts = set(requested)
 	def build():
 		if profile:
 			start = perf_counter()
@@ -386,8 +387,7 @@ def request(line, stack):
 
 	# Snapshot after uploads and while holding the workspace lock. Keep the
 	# report on the diagnostic stream, including partial outputs on failure.
-	if output:
-		original = stamp(destination(output))
+	original = {name: stamp(destination(name)) for name in requested}
 	if discover or automatic:
 		before = snapshot(root)
 	try:
@@ -397,12 +397,13 @@ def request(line, stack):
 		status = 127 if isinstance(e, FileNotFoundError) else 126
 	# A failed recipe can leave a newer target that a timestamp-based build
 	# will accept on retry. Keep its last failed version outside the tree.
-	if status and output:
-		path = destination(output)
-		current_output = stamp(path)
-		if current_output and current_output != original:
-			failed = storage.private_dir(project / 'failed')
-			os.replace(path, failed / hashlib.sha256(os.fsencode(output)).hexdigest())
+	if status:
+		for name, prior in original.items():
+			path = destination(name)
+			current_output = stamp(path)
+			if current_output and current_output != prior:
+				failed = storage.private_dir(project / 'failed')
+				os.replace(path, failed / hashlib.sha256(os.fsencode(name)).hexdigest())
 	if discover or automatic:
 		after = snapshot(root)
 		if discover or status:

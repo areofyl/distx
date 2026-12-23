@@ -166,14 +166,14 @@ def local_fingerprint(f, name, st, cache, verbose):
 			slot[:len(record)] = record
 	return digest, signatures
 
-def local_artifacts(candidates, output, cache, verbose, installed=None):
+def local_artifacts(candidates, requested, cache, verbose, installed=None):
 	known, stamps = {}, {}
 	for name in candidates:
 		if installed is not None:
 			if name not in installed.stamps:
 				continue
 			check_destination(name, installed.stamps[name])
-		elif name != output:
+		elif name not in requested:
 			sys.exit('distx: unexpected output candidate')
 		path = output_path(name)
 		if not path.is_file():
@@ -206,7 +206,7 @@ def publish(pending, stamps, installed, client):
 			check_destination(name, stamps.get(name))
 			if name in stamps:
 				# An explicit single output needs only one atomic rename.
-				if installed is not None:
+				if installed is not None or len(pending) > 1:
 					backup = tmp + '.old'
 					os.link(name, backup, follow_symlinks=False)
 					backups[name] = backup
@@ -240,13 +240,13 @@ def publish(pending, stamps, installed, client):
 			if os.path.samestat(os.lstat(backup), os.lstat(name)):
 				restored.append(name)
 			os.unlink(backup)
-		if restored:
+		if restored and installed is not None:
 			installed.remember({name: artifact_stamp(os.lstat(name)) for name in restored})
 		raise
 	for backup in backups.values():
 		os.unlink(backup)
 
-def receive_outputs(proc, output, verbose, stamps, client, cache, profile, codec, installed=None, persistent=False):
+def receive_outputs(proc, requested, verbose, stamps, client, cache, profile, codec, installed=None, persistent=False):
 	# Stage beside the destination. A failed command or SSH connection must
 	# leave the last successful build untouched.
 	pending = {}
@@ -287,7 +287,7 @@ def receive_outputs(proc, output, verbose, stamps, client, cache, profile, codec
 				if installed is not None:
 					expected = eligible(name) and name not in installed.inputs
 				else:
-					expected = name == output
+					expected = name in requested
 				if name in pending or name in unchanged or name != str(path) or not expected:
 					sys.exit('distx: unexpected output: ' + name)
 				path.parent.mkdir(parents=True, exist_ok=True)
@@ -340,8 +340,9 @@ def receive_outputs(proc, output, verbose, stamps, client, cache, profile, codec
 		with installed.lock() if installed is not None and pending else nullcontext():
 			# The forked helper may outlive a cancelled CLI. Discard its staged files.
 			check_client(client)
-			if output and not pending and output not in unchanged:
-				sys.exit('distx: missing build output')
+			missing = requested.difference(pending, unchanged)
+			if missing:
+				sys.exit('distx: missing build output: ' + min(missing))
 			# A different command may have produced the same output before. It
 			# wasn't a delta basis, but still has a verified local identity.
 			if installed is not None:

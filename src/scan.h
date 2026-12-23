@@ -13,6 +13,8 @@ struct path_rule {
 struct selection {
 	struct path_rule *rules;
 	size_t count;
+	const char **outputs;
+	size_t output_count;
 	bool tracked_only, limited, verbose, generic;
 };
 

@@ -22,7 +22,6 @@ struct job {
 	bool verbose;
 	bool sync;
 	unsigned flags;
-	char *output;
 	int count;
 	double started;
 	struct command_plan plan;
@@ -35,7 +34,7 @@ static int execute_job(char *host, const struct job *job) {
 	if (job->plan.execute)
 		return job->plan.execute(host, job->args, job->count, &job->plan);
 	double start = profiling() ? now_ms() : 0;
-	int status = job->sync ? run_workspace(host, job->args, job->flags, job->output, job->files) :
+	int status = job->sync ? run_workspace(host, job->args, job->flags, job->files) :
 		run_ssh(host, job->args, STDIN_FILENO, STDOUT_FILENO);
 	if (profiling() && strcmp(host, "localhost"))
 		report_time("Remote execution total", start);
@@ -265,19 +264,18 @@ cleanup:
 	return status;
 }
 
-int run_job(char *host, char *args[], int count, unsigned flags, enum sync_mode sync, char *output,
+int run_job(char *host, char *args[], int count, unsigned flags, enum sync_mode sync,
 		struct selection *files) {
 	struct job job = {.args = args, .verbose = flags & WORKSPACE_VERBOSE, .files = files, .count = count};
 	if (profiling())
 		job.started = now_ms();
-	job.output = output;
 	bool generic = flags & WORKSPACE_GENERIC;
 	job.flags = flags | (profiling() ? WORKSPACE_PROFILE : 0) |
 		(sync == SYNC_DISCOVER ? WORKSPACE_DISCOVER : 0) |
 		(sync == SYNC_BUILD ? WORKSPACE_AUTO_OUTPUTS : 0);
-	if (!generic && !output && sync == SYNC_AUTO && tools.plan)
+	if (!generic && sync == SYNC_AUTO && tools.plan)
 		job.plan = tools.plan(args, count);
-	job.sync = output || sync == SYNC_ON || sync == SYNC_DISCOVER || sync == SYNC_BUILD ||
+	job.sync = sync == SYNC_ON || sync == SYNC_DISCOVER || sync == SYNC_BUILD ||
 		job.plan.workspace;
 	if (!host)
 		host = getenv("DISTX_HOST");

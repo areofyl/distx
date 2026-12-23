@@ -452,7 +452,19 @@ int scan_workspace(const char *directory, FILE *manifest, struct selection *file
 		fprintf(stderr, "distx: cannot check ignored files\n");
 		goto done;
 	}
+	/* Both local helper transports read [output paths, input records]. */
+	fputs("[[", manifest);
+	for (size_t i = 0; i < files->output_count; i++) {
+		if (i)
+			fputc(',', manifest);
+		write_name(manifest, files->outputs[i]);
+	}
+	fputs("],", manifest);
 	status = hash_inputs(directory, paths, ignored, manifest, &index);
+	if (!status && (fputc(']', manifest) == EOF || ferror(manifest))) {
+		perror("workspace manifest");
+		status = 1;
+	}
 done:
 	for (size_t i = 0; i < index.count; i++)
 		free(index.names[i]);

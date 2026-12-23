@@ -121,7 +121,7 @@ with TemporaryDirectory() as folder:
 			wire.write(json.dumps(['copy', 'second', 3, True, origin, '0'*64]).encode() + b'\n')
 			wire.seek(0)
 			try:
-				artifacts.receive_outputs(SimpleNamespace(stdout=wire), None, False, {}, None,
+				artifacts.receive_outputs(SimpleNamespace(stdout=wire), set(), False, {}, None,
 					None, False, None, SimpleNamespace(inputs={}))
 			except SystemExit as e:
 				assert str(e) == ('distx: duplicate output checksum mismatch' if origin == 'first'
