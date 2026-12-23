@@ -24,6 +24,8 @@ def ssh():
 	os.chdir(os.environ['HOME'])
 	command = shlex.split(sys.argv[-1])
 	fault = os.environ['FAULT']
+	if 'SECOND_BUILD' in os.environ:
+		Path('second-started').touch()
 	if not fault:
 		os.execvp(command[0], command)
 	if fault in ('download', 'drop-build'):
@@ -182,6 +184,59 @@ Path('result').write_bytes(b'late')
 		self.workspace()
 		self.build('', command, options)
 		self.assertEqual(first.read_bytes(), self.source.read_bytes()[:8192])
+
+	def overlapping_builds(self, other):
+		# Both clients take their local output snapshots before publication.
+		# The second request carries different bytes for the same input path.
+		self.build()
+		self.source.write_bytes(b'first version')
+		def start(output, gate, **env):
+			command = """
+import sys, time
+from pathlib import Path
+output, gate = sys.argv[1:]
+home = Path.home()
+(home / (gate + '-running')).touch()
+for _ in range(1000):
+	if (home / gate).exists():
+		break
+	time.sleep(0.01)
+else:
+	sys.exit('timed out waiting for release')
+Path(output).write_bytes(Path('input').read_bytes())
+"""
+			return subprocess.Popen([DISTX, 'build', '--host', 'test-host', '--include', 'input',
+				'--output', output, 'python3', '-c', command, output, gate], cwd=self.project,
+				env=dict(self.env, FAULT='', **env), stdin=subprocess.DEVNULL, stderr=subprocess.PIPE)
+
+		with start('result', 'release') as first:
+			wait_for((self.worker / 'release-running').exists)
+			self.source.write_bytes(b'second version')
+			with start(other, 'finish', SECOND_BUILD='1') as second:
+				wait_for((self.worker / 'second-started').exists)
+				with self.assertRaises(BlockingIOError):
+					self.workspace()
+				self.assertFalse((self.worker / 'finish-running').exists())
+				(self.worker / 'release').touch()
+				_, error = first.communicate(timeout=15)
+				self.assertEqual(first.returncode, 0, error)
+				(self.worker / 'finish').touch()
+				_, error = second.communicate(timeout=15)
+				if other == 'result':
+					self.assertNotEqual(second.returncode, 0)
+					self.assertIn(b'local output changed during build', error)
+				else:
+					self.assertEqual(second.returncode, 0, error)
+					self.assertEqual((self.project / other).read_bytes(), b'second version')
+		self.assertEqual(self.output.read_bytes(), b'first version')
+		self.assertEqual((self.workspace() / 'tree/input').read_bytes(), b'second version')
+		self.build()
+
+	def test_concurrent_disjoint_outputs(self):
+		self.overlapping_builds('other')
+
+	def test_concurrent_same_output(self):
+		self.overlapping_builds('result')
 
 if __name__ == '__main__' and sys.argv[1:2] == ['ssh']:
 	sys.exit(ssh())
