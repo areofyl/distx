@@ -1,9 +1,11 @@
 """Cache local signatures and stage verified outputs on the client."""
 from contextlib import nullcontext
+import hashlib
 import json
 import os
 from pathlib import Path
 from select import select
+import stat
 import sys
 import tempfile
 from time import perf_counter
@@ -20,13 +22,15 @@ def output_path(name):
 		sys.exit('distx: unsafe output path: ' + name)
 	return path
 
-def copy_record(stream, dest, size):
+def copy_record(stream, dest, size, digest=None):
 	if not isinstance(size, int) or size < 0:
 		sys.exit('distx: invalid output size')
 	while size:
 		data = stream.read(min(size, 65536))
 		if not data:
 			sys.exit('distx: truncated build output')
+		if digest is not None:
+			digest.update(data)
 		dest.write(data)
 		size -= len(data)
 	dest.flush()
@@ -112,6 +116,24 @@ def check_destination(name, expected):
 	if current != expected:
 		sys.exit('distx: local output changed during build: ' + name)
 
+def copy_output(tmp, size, origin, digest, pending, unchanged, stamps):
+	# Only an earlier verified output in this response can supply the bytes.
+	if origin in unchanged:
+		check_destination(origin, stamps[origin])
+		path = origin
+	elif origin in pending and pending[origin] != tmp.name:
+		path = pending[origin]
+	else:
+		sys.exit('distx: unknown duplicate output source')
+	with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as f:
+		info = os.fstat(f.fileno())
+		if not stat.S_ISREG(info.st_mode) or info.st_size != size:
+			sys.exit('distx: invalid duplicate output source')
+		checksum = hashlib.sha256()
+		copy_record(f, tmp, size, checksum)
+	if checksum.hexdigest() != digest:
+		sys.exit('distx: duplicate output checksum mismatch')
+
 def local_fingerprint(f, name, st, cache, verbose):
 	stamp = artifact_stamp(st)
 	if cache:
@@ -191,10 +213,13 @@ def receive_outputs(proc, output, verbose, stamps, client, cache, profile, codec
 				if kind == 'reused' and (verbose or profile):
 					print(f'[distx] Reused {name} (command skipped)', file=sys.stderr)
 				unchanged.add(name)
-			elif kind == 'file':
+			elif kind in ('file', 'copy'):
 				if profile:
 					start = perf_counter()
-				name, size, executable = args
+				if kind == 'copy':
+					name, size, executable, origin, digest = args
+				else:
+					name, size, executable = args
 				path = output_path(name)
 				if installed is not None:
 					expected = eligible(name) and name not in installed.inputs
@@ -205,15 +230,21 @@ def receive_outputs(proc, output, verbose, stamps, client, cache, profile, codec
 				path.parent.mkdir(parents=True, exist_ok=True)
 				with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
 					pending[name] = tmp.name
-					basis = nullcontext()
-					if name in stamps:
-						try:
-							basis = os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), 'rb')
-						except FileNotFoundError:
-							sys.exit('distx: local output changed during build: ' + name)
-					with basis as old:
-						received, reused, patched = receive_blocks(source, tmp, size, old, verify=True, codec=codec)
-					stats[name] = (received, size, reused, patched)
+					if kind == 'copy':
+						copy_output(tmp, size, origin, digest, pending, unchanged, stamps)
+						stats[name] = (0, size, size, 0)
+						if verbose:
+							print(f'[distx] Deduplicated {name} from {origin}', file=sys.stderr)
+					else:
+						basis = nullcontext()
+						if name in stamps:
+							try:
+								basis = os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), 'rb')
+							except FileNotFoundError:
+								sys.exit('distx: local output changed during build: ' + name)
+						with basis as old:
+							received, reused, patched = receive_blocks(source, tmp, size, old, verify=True, codec=codec)
+						stats[name] = (received, size, reused, patched)
 					os.fchmod(tmp.fileno(), 0o700 if executable else 0o600)
 				if profile:
 					reconstruction += perf_counter() - start

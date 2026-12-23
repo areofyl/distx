@@ -98,12 +98,39 @@ grep -Eq '^Delta transfer +0 bytes' "$tmp/result"
 python3 -B - <<'PY'
 from io import BufferedWriter, BytesIO
 from random import Random
-from tempfile import TemporaryFile
+from tempfile import TemporaryDirectory, TemporaryFile
+from types import SimpleNamespace
+from pathlib import Path
+import json
+import os
 from unittest.mock import patch
 import zlib
 
 from benchmarks.benchmark_delta import replay
-from src import receiver, transfer
+from src import artifacts, receiver, transfer
+
+# Invalid references or a mismatched digest must discard the entire staged batch.
+here = Path.cwd()
+with TemporaryDirectory() as folder:
+	os.chdir(folder)
+	try:
+		for origin in ('missing', 'second', 'first'):
+			wire = BytesIO()
+			wire.write(b'["file","first",3,true]\n')
+			transfer.send_blocks(BytesIO(b'abc'), wire, 3, False, verify=True)
+			wire.write(json.dumps(['copy', 'second', 3, True, origin, '0'*64]).encode() + b'\n')
+			wire.seek(0)
+			try:
+				artifacts.receive_outputs(SimpleNamespace(stdout=wire), None, False, {}, None,
+					None, False, None, SimpleNamespace(inputs={}))
+			except SystemExit as e:
+				assert str(e) == ('distx: duplicate output checksum mismatch' if origin == 'first'
+					else 'distx: unknown duplicate output source'), e
+			else:
+				raise AssertionError('invalid copy accepted')
+			assert not list(Path.cwd().iterdir())
+	finally:
+		os.chdir(here)
 
 # Simulate a worker whose timer wakes every 20 ms. Keep the long-run rate
 # across writes, without accumulating credit during a one-second stall.

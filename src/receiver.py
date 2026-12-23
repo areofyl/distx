@@ -1,4 +1,5 @@
 """Synchronize the worker tree, run the command and return its artifacts."""
+from collections import Counter
 from contextlib import ExitStack
 import hashlib
 import selectors
@@ -317,27 +318,46 @@ def request(line, stack):
 	def send_outputs():
 		nonlocal result
 		dest = PacedWriter(sys.stdout.buffer, kib) if kib else sys.stdout.buffer
-		for name in sorted(artifacts):
+		# Prefer local delta bases so a missing sibling can reuse an unchanged file.
+		outputs = {}
+		sizes = Counter()
+		for name in sorted(artifacts, key=lambda n: (n not in local_outputs, n)):
 			path = destination(name)
 			info = stamp(path)
 			if not info:
 				sys.exit('distx: missing or unsafe output: ' + name)
+			outputs[name] = (path, info)
+			sizes[info[1]] += 1
+
+		origins = {}
+		links = {}
+		for name, (path, info) in outputs.items():
 			if result_key is not None:
 				result = (result_key, info)
 			with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), 'rb') as f:
 				size = info[1]
 				executable = bool(info[4] & 0o111)
 				local = local_outputs.get(name)
-				if local and local[:2] == [size, executable]:
+				comparable = local and local[:2] == [size, executable]
+				if comparable or sizes[size] > 1:
 					if profile:
 						start = perf_counter()
-					same = fingerprint(f) == local[2] and stamp(path) == info
+					identity = (os.fstat(f.fileno()).st_dev, *info)
+					if identity not in links:
+						links[identity] = fingerprint(f)
+						f.seek(0)
+					digest = links[identity]
+					if stamp(path) != info:
+						sys.exit('distx: output changed during transfer: ' + name)
 					if profile:
 						timings['check'] += perf_counter() - start
-					if same:
+					origin = origins.setdefault((size, digest), name)
+					if comparable and digest == local[2]:
 						print(json.dumps(['unchanged', name]), flush=True)
 						continue
-					f.seek(0)
+					if origin != name:
+						print(json.dumps(['copy', name, size, executable, origin, digest]), flush=True)
+						continue
 				print(json.dumps(['file', name, size, executable]), flush=True)
 				send_blocks(f, dest, size, compress, local, verify=True, timings=timings,
 					previous=previous.get(name), flush_interval=8192)

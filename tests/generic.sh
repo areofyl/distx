@@ -73,3 +73,44 @@ test "$(cat node_modules/result.pyc)" = changedsecond
 test "$(cat report.jar)" = metadata
 "$distx" run "$@" --host example --sync cat target/input.rlib </dev/null > "$tmp/result"
 cmp target/input.rlib "$tmp/result"
+
+# One payload for a hard link and a separate copy with different permissions.
+# Equal length alone must never merge outputs.
+mkdir "$tmp/duplicates"
+cd "$tmp/duplicates"
+printf first > input
+cat > generate <<'SH'
+set -eu
+mkdir -p out
+rm -f out/a out/b
+(printf '\000asm'; cat input) > out/a
+ln out/a out/b
+cp out/a out/c
+chmod +x out/a
+chmod -x out/c
+printf '\000asmother' > out/d
+SH
+duplicates() {
+	"$distx" build "$@" --verbose --host example sh generate </dev/null 2>"$tmp/log"
+	cmp out/a out/b
+	cmp out/a out/c
+	test -x out/a
+	test -x out/b
+	test ! -x out/c
+	printf '\000asmother' | cmp - out/d
+	(printf '\000asm'; cat input) | cmp - out/a
+}
+duplicates "$@"
+test "$(grep -c '0 bytes transferred for 9 bytes, 9 reused' "$tmp/log")" -eq 2
+test "$(grep -c 'Retrieved .* ([1-9]' "$tmp/log")" -eq 2
+python3 -B -c 'import os; assert len({os.stat("out/"+n).st_ino for n in "abc"}) == 3'
+duplicates "$@"
+test "$(grep -c 'download skipped' "$tmp/log")" -eq 4
+rm out/a
+duplicates "$@"
+grep -q 'Deduplicated out/a from out/b' "$tmp/log"
+grep -q 'Retrieved out/a (0 bytes transferred' "$tmp/log"
+printf newer > input
+duplicates "$@"
+test "$(grep -c 'Deduplicated' "$tmp/log")" -eq 2
+test "$(grep -c 'Retrieved .* ([1-9]' "$tmp/log")" -eq 1
