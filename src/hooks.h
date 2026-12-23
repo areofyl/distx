@@ -15,6 +15,7 @@ struct command_plan {
 struct tool_hooks {
 	struct command_plan (*plan)(char *args[], int count);
 	bool (*generated)(const char *name, bool directory);
+	int (*compiled)(int fd);
 	const char *help;
 };
 

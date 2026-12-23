@@ -213,6 +213,29 @@ SH
 	test -x fifth
 )
 product_inputs once
+
+# Generic discovery uses execute bits even when a file resembles a known format.
+generic_formats() (
+	mkdir "$tmp/formats-$1"
+	cd "$tmp/formats-$1"
+	"$distx" build --host example sh -ec '
+		printf "MZ" > notes
+		printf "\000asmdata" > module
+		printf "\317\372\355\376" > object
+		printf "\177ELF\002\001\000\000\000\000\000\000\000\000\000\000\002\000" > library
+		printf "\177ELF\002\001\000\000\000\000\000\000\000\000\000\000\001\000" > tool
+		printf unknown > result.anything
+		chmod +x tool result.anything
+	' </dev/null 2>"$tmp/log"
+	test -x tool
+	test -x result.anything
+	for path in notes module object library; do
+		test ! -e "$path"
+	done
+	"$distx" build --host example --output module true </dev/null
+	printf '\000asmdata' | cmp - module
+)
+generic_formats once
 for option in --output --reuse-output; do
 	if "$distx" run --host example "$option" a --reuse-output b true </dev/null 2>"$tmp/log"; then exit 1; fi
 	grep -q 'Usage:' "$tmp/log"
@@ -230,6 +253,7 @@ content_inputs warm 0
 multiple_outputs connected
 grep -q 'persistent workspace worker' "$tmp/log"
 product_inputs connected
+generic_formats connected
 "$distx" build --generic --verbose --exclude omitted --host example cargo build </dev/null 2>"$tmp/log"
 grep -q 'persistent workspace worker' "$tmp/log"
 grep -q '0 sent,' "$tmp/log"
@@ -259,7 +283,8 @@ chmod -x out/c
 printf '\000asmother' > out/d
 SH
 duplicates() {
-	"$distx" build --verbose --host example sh generate </dev/null 2>"$tmp/log"
+	"$distx" build --verbose --host example --output out/a --output out/b \
+		--output out/c --output out/d sh generate </dev/null 2>"$tmp/log"
 	cmp out/a out/b
 	cmp out/a out/c
 	test -x out/a

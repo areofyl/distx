@@ -132,6 +132,21 @@ static int hash_file(const char *path, const char *relative, FILE *manifest, boo
 		close(fd);
 		return 1;
 	}
+	bool executable = st.st_mode & (S_IXUSR | S_IXGRP | S_IXOTH);
+	if (!index->files->generic && !input && executable && tools.compiled) {
+		int compiled = tools.compiled(fd);
+		if (compiled) {
+			if (compiled < 0)
+				perror(path);
+			else
+				skipped(index->files, relative, "untracked executable, use --include to select it");
+			close(fd);
+			return compiled < 0;
+		}
+	}
+
+	char hash[65] = "";
+#if DISTX_BLAKE3
 	FILE *file = fdopen(fd, "rb");
 	if (!file) {
 		perror(path);
@@ -140,25 +155,13 @@ static int hash_file(const char *path, const char *relative, FILE *manifest, boo
 	}
 
 	unsigned char buffer[64 * 1024];
-	bool executable = st.st_mode & (S_IXUSR | S_IXGRP | S_IXOTH);
-	size_t initial = executable ? 4 : (DISTX_BLAKE3 ? sizeof(buffer) : 0);
-	size_t n = fread(buffer, 1, initial, file);
-	/* Keep executable scripts, but skip compiled ELF programs without a suffix. */
-	if (!index->files->generic && !input && executable && n == 4 && !memcmp(buffer, "\177ELF", 4)) {
-		skipped(index->files, relative, "untracked executable, use --include to select it");
-		fclose(file);
-		return 0;
-	}
-
-	char hash[65] = "";
-#if DISTX_BLAKE3
 	blake3_hasher hasher;
 	blake3_hasher_init(&hasher);
+	size_t n = fread(buffer, 1, sizeof(buffer), file);
 	while (n && !ferror(file)) {
 		blake3_hasher_update(&hasher, buffer, n);
 		n = fread(buffer, 1, sizeof(buffer), file);
 	}
-#endif
 	struct stat after;
 	if (fstat(fd, &after) || after.st_ctim.tv_sec != st.st_ctim.tv_sec ||
 			after.st_ctim.tv_nsec != st.st_ctim.tv_nsec || after.st_size != st.st_size) {
@@ -173,7 +176,6 @@ static int hash_file(const char *path, const char *relative, FILE *manifest, boo
 	}
 	fclose(file);
 
-#if DISTX_BLAKE3
 	unsigned char digest[BLAKE3_OUT_LEN];
 	blake3_hasher_finalize(&hasher, digest, sizeof(digest));
 	static const char hex[] = "0123456789abcdef";
@@ -182,7 +184,9 @@ static int hash_file(const char *path, const char *relative, FILE *manifest, boo
 		hash[2 * i + 1] = hex[digest[i] & 15];
 	}
 	hash[sizeof(hash) - 1] = '\0';
-
+#else
+	/* The helper rechecks this identity before and after hashing. */
+	close(fd);
 #endif
 
 	if (!*first)

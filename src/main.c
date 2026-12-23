@@ -50,7 +50,7 @@ int main(int argc, char *argv[]) {
 			"\nCommands:\n"
 			"  run        Run a command directly. Use --sync to send the project first.\n"
 			"  build      Run any command and return likely build products from the worker\n"
-			"             Detects executables. Use --output for other files. Requires Python 3.\n"
+			"             Generic builds use execute bits. Use --output for other files. Requires Python 3.\n"
 			"             Remote builds sync the project first.\n"
 			"  connect    Reuse SSH workers for workspace builds, exec and ping\n"
 			"  disconnect Close the session after the current command\n"

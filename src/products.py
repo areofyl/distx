@@ -2,7 +2,6 @@
 import json
 import os
 from pathlib import Path
-import stat
 import tempfile
 
 def eligible(name):
@@ -12,35 +11,19 @@ def eligible(name):
 		return False
 	return True
 
-def product(root, name, info, tools):
-	# Read only a short header. In particular, ELF relocatable objects are
-	# intermediate even if the toolchain sets the execute bit on them.
-	if not info[2] or not eligible(name) or (tools and tools.intermediate(Path(name))):
-		return False
-	path = root / name
-	try:
-		with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as f:
-			if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
-				return False
-			header = f.read(18)
-	except OSError:
-		return False
-	if header.startswith(b'\x7fELF'):
-		return header[16:18] in (b'\x02\0', b'\x03\0', b'\0\x02', b'\0\x03')
-	if info[3] & 0o111 or header.startswith((b'MZ', b'\0asm', b'\xcf\xfa\xed\xfe', b'\xfe\xed\xfa\xcf')):
-		return True
-	return tools is not None and tools.product_hint(Path(name))
-
 def select_products(root, before, after, inputs, previous, tools=None):
 	products = {}
 	for name, info in after.items():
-		if name in inputs:
+		if name in inputs or not info[2]:
+			continue
+		# Generic builds use only the regular-file snapshot, even on a history hit.
+		if tools is None and not (info[3] & 0o111):
 			continue
 		if before.get(name) == info:
 			# A no-op rebuild can still restore an output deleted on the client.
 			if previous.get(name) == list(info):
 				products[name] = previous[name]
-		elif product(root, name, info, tools):
+		elif eligible(name) and (tools is None or tools.product(root, Path(name), info[3])):
 			products[name] = list(info)
 	return products
 

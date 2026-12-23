@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import sys
 
 def remote_cargo(host):
@@ -93,3 +94,21 @@ def product_hint(path):
 		return True
 	return (leaf.endswith(('.bin', '.exe')) or not path.suffix) and any(
 		part.lower() in OUTPUT_DIRS for part in path.parts[:-1])
+
+def product(root, path, mode):
+	if intermediate(path):
+		return False
+	try:
+		fd = os.open(root / path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+		with os.fdopen(fd, 'rb') as f:
+			if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+				return False
+			header = f.read(18)
+	except OSError:
+		return False
+	# ELF relocatable objects can carry execute bits even when intermediate.
+	if header.startswith(b'\x7fELF'):
+		return header[16:18] in (b'\x02\0', b'\x03\0', b'\0\x02', b'\0\x03')
+	if mode & 0o111 or header.startswith((b'MZ', b'\0asm', b'\xcf\xfa\xed\xfe', b'\xfe\xed\xfa\xcf')):
+		return True
+	return product_hint(path)

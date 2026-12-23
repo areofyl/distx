@@ -1,6 +1,8 @@
+#define _POSIX_C_SOURCE 200809L
 #include "compiler.h"
 
 #include <string.h>
+#include <unistd.h>
 
 /* Convenience defaults for run. Explicit sync modes and generic commands
  * never consult this list. */
@@ -34,8 +36,18 @@ static bool generated(const char *name, bool directory) {
 		!strcmp(ext, ".rlib"));
 }
 
+/* Recognize untracked ELF programs without consuming the scanner's input. */
+static int compiled(int fd) {
+	char header[4];
+	ssize_t n = pread(fd, header, sizeof(header), 0);
+	if (n < 0)
+		return -1;
+	return n == (ssize_t)sizeof(header) && !memcmp(header, "\177ELF", sizeof(header));
+}
+
 const struct tool_hooks tools = {
 	.generated = generated,
+	.compiled = compiled,
 	.plan = plan_command,
 	.help = "\nOptional build tool adapters (--adapters):\n"
 		"  With run, make, gmake, ninja, cargo build/check/test/run and go build/test sync automatically.\n"
