@@ -55,7 +55,7 @@ static int run_command(char *args[], int input, int output) {
 		perror("waitpid");
 		return 1;
 	}
-	return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+	return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
 }
 
 int run_stage(const char *stage, char *args[], int input, int output) {

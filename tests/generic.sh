@@ -162,3 +162,12 @@ mv tool "$tmp/original-tool"
 test ! -e tool
 "$distx" build "$@" --host example make -j4 </dev/null 2>"$tmp/log"
 cmp tool "$tmp/original-tool"
+
+# A signal must mean the same thing locally and through the worker.
+mkdir "$tmp/signals"
+cd "$tmp/signals"
+for host in localhost example; do
+	status=0
+	"$distx" run "$@" --sync --host "$host" sh -c 'kill -TERM $$' </dev/null || status=$?
+	test "$status" -eq 143
+done
