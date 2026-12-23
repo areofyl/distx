@@ -126,7 +126,17 @@ static void write_name(FILE *stream, const char *name) {
 	fputc('"', stream);
 }
 
-static int hash_file(const char *path, const char *relative, FILE *manifest, bool *first, bool input) {
+static void skipped(const struct selection *files, const char *name, const char *reason) {
+	if (!files->verbose)
+		return;
+	fprintf(stderr, "[distx] Skipped ");
+	write_name(stderr, name);
+	fprintf(stderr, " (%s)\n", reason);
+}
+
+static int hash_file(const char *path, const char *relative, FILE *manifest, bool *first,
+		const struct index_paths *index) {
+	bool input = index->files->limited || tracked(index, relative, false);
 	int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
 	if (fd < 0) {
 		perror(path);
@@ -147,9 +157,11 @@ static int hash_file(const char *path, const char *relative, FILE *manifest, boo
 
 	unsigned char buffer[64 * 1024];
 	bool executable = st.st_mode & (S_IXUSR | S_IXGRP | S_IXOTH);
-	size_t n = fread(buffer, 1, executable ? 4 : DISTX_BLAKE3 ? sizeof(buffer) : 0, file);
+	size_t initial = executable ? 4 : (DISTX_BLAKE3 ? sizeof(buffer) : 0);
+	size_t n = fread(buffer, 1, initial, file);
 	/* Keep executable scripts, but skip compiled ELF programs without a suffix. */
 	if (!input && executable && n == 4 && !memcmp(buffer, "\177ELF", 4)) {
+		skipped(index->files, relative, "untracked executable, use --include to select it");
 		fclose(file);
 		return 0;
 	}
@@ -237,15 +249,24 @@ static int scan_directory(char path[PATH_MAX], size_t prefix, FILE *paths,
 		}
 		bool directory = S_ISDIR(st.st_mode);
 		struct selection *files = index->files;
-		if (!selected(files, path + prefix, directory, false))
+		if (!selected(files, path + prefix, directory, false)) {
+			skipped(files, path + prefix, "path filter");
 			continue;
+		}
+		if (!directory && !S_ISREG(st.st_mode)) {
+			skipped(files, path + prefix, "symlink or special file");
+			continue;
+		}
+		bool skip = generated || (directory ? build_directory(name) : generated_file(name));
+		if ((files->tracked_only || (skip && !files->limited)) &&
+				!tracked(index, path + prefix, directory)) {
+			skipped(files, path + prefix, files->tracked_only ? "untracked" :
+				"assumed generated, use --include to select it");
+			continue;
+		}
 		if (directory) {
-			bool skip = generated || build_directory(name);
-			if ((!files->tracked_only && (!skip || files->limited)) || tracked(index, path + prefix, true))
-				status = scan_directory(path, prefix, paths, index, skip);
-		} else if (S_ISREG(st.st_mode) && ((!files->tracked_only &&
-				(files->limited || (!generated && !generated_file(name)))) ||
-				tracked(index, path + prefix, false))) {
+			status = scan_directory(path, prefix, paths, index, skip);
+		} else {
 			if (fprintf(paths, "%s%c", path + prefix, 0) < 0) {
 				perror("workspace paths");
 				status = 1;
@@ -371,12 +392,13 @@ static int hash_inputs(const char *directory, FILE *paths, FILE *ignored, FILE *
 			goto done;
 		}
 		if (next == length && !memcmp(skip, name, length)) {
+			skipped(index->files, name, "Git ignored");
 			next = getdelim(&skip, &skip_capacity, 0, ignored);
 			continue;
 		}
 		memcpy(path + prefix, name, length);
 		selected(index->files, name, false, true);
-		if (hash_file(path, name, manifest, &first, index->files->limited || tracked(index, name, false)))
+		if (hash_file(path, name, manifest, &first, index))
 			goto done;
 	}
 	for (size_t i = 0; i < index->files->count; i++) {

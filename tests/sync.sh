@@ -36,6 +36,12 @@ for directory in "$root" "$root/"; do
 	diff -u "$tmp/expected" "$tmp/actual"
 done
 
+./distx sync --dry-run --verbose "$root" > "$tmp/actual" 2> "$tmp/reasons"
+cmp "$tmp/expected" "$tmp/actual"
+grep -q 'Skipped "build" (assumed generated' "$tmp/reasons"
+grep -q 'Skipped "src/test.o" (assumed generated' "$tmp/reasons"
+grep -q 'Skipped "program" (untracked executable' "$tmp/reasons"
+
 for invalid in "$root/missing" "$root/test.c"; do
 	if ./distx sync --dry-run "$invalid" 2>/dev/null; then
 		echo "Unexpected success for $invalid" >&2

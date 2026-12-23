@@ -22,7 +22,7 @@ static int usage(const char *program) {
 	fprintf(stderr, "       %s connect|disconnect <host>\n", program);
 	fprintf(stderr, "       %s exec <host> <command> [args...]\n", program);
 	fprintf(stderr, "       %s ping <host> [-c count]\n", program);
-	fprintf(stderr, "       %s sync --dry-run [filters] <directory>\n", program);
+	fprintf(stderr, "       %s sync --dry-run [--verbose] [filters] <directory>\n", program);
 	fprintf(stderr, "       %s workspace list|remove|prune|limit <host> [options]\n", program);
 	fprintf(stderr, "       %s worker\n", program);
 	return 1;
@@ -35,7 +35,7 @@ int main(int argc, char *argv[]) {
 			"       distx connect|disconnect <host>\n"
 			"       distx exec <host> <command> [args...]\n"
 			"       distx ping <host> [-c count]\n"
-			"       distx sync --dry-run [filters] <directory>\n"
+			"       distx sync --dry-run [--verbose] [filters] <directory>\n"
 			"       distx workspace list <host>\n"
 			"       distx workspace remove <host> <id> [--apply]\n"
 			"       distx workspace prune <host> --max-mib <size> [--apply]\n"
@@ -73,7 +73,7 @@ int main(int argc, char *argv[]) {
 			"                 Use only for deterministic outputs controlled by the command and synced files.\n"
 			"                 Use --output when external dependencies or the toolchain can change.\n"
 			"                 A hit skips all side effects and does not replay stdout or stderr.\n"
-			"  --verbose      Print the selected host to stderr\n"
+			"  --verbose      Explain host choice and workspace input exclusions on stderr\n"
 			"  --profile      Print stage timings to stderr, including workspace transfers\n"
 			"  --help         Show help\n"
 			"  --version      Show version\n"
@@ -158,11 +158,12 @@ int main(int argc, char *argv[]) {
 			if (i + 1 == argc || select_path(&files, argv[i+1], !strcmp(argv[i], "--exclude")))
 				return usage(argv[0]);
 			i += 2;
-		} else if (preview) {
-			break;
 		} else if (strcmp(argv[i], "--verbose") == 0) {
 			flags |= WORKSPACE_VERBOSE;
+			files.verbose = true;
 			i++;
+		} else if (preview) {
+			break;
 		} else if (!strcmp(argv[i], "--generic")) {
 			flags |= WORKSPACE_GENERIC;
 			i++;
