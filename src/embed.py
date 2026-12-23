@@ -1,6 +1,8 @@
 """Package the client and SSH receiver for python3 -I -c without project imports."""
+import base64
 import json
 import sys
+import zlib
 from pathlib import Path
 
 # Keep modules in separate namespaces and preserve filenames in tracebacks.
@@ -31,7 +33,10 @@ def main():
 	worker = ('cas', 'tree', 'command', 'outputs', 'receiver')
 	receiver = common + '\n'.join(load_source(name) for name in worker) + '.main()\n'
 	client = common + load_source('artifacts') + '\n' + load_source('sync') + f'.main({receiver!r})\n'
-	print(json.dumps(client))
+	# The client includes both helpers in a single python -c argument.
+	# Keep it below the 128 KiB per-argument limit on 4 KiB Linux pages.
+	packed = base64.b64encode(zlib.compress(client.encode()))
+	print(json.dumps(f'import base64,zlib;exec(zlib.decompress(base64.b64decode({packed!r})))'))
 
 if __name__ == '__main__':
 	main()
