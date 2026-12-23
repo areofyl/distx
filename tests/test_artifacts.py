@@ -1,4 +1,5 @@
 """Client publication and ownership tests with an isolated project and home."""
+from hashlib import sha256
 from io import BytesIO
 import json
 import os
@@ -115,4 +116,16 @@ class Publication(unittest.TestCase):
 			receive_outputs(SimpleNamespace(stdout=wire), {'one', 'two'}, False, stamps,
 				None, None, False, None, persistent=True)
 		self.assertEqual(Path('one').read_text(), 'original')
+
+	def test_invalid_status_cannot_publish(self):
+		for status in (None, False, 0.0, -1, 256):
+			wire = BytesIO()
+			wire.write(b'["file","result",0,false]\n')
+			wire.write(sha256(b'').digest())
+			wire.write(json.dumps(['done', status, None, None]).encode() + b'\n')
+			wire.seek(0)
+			with self.assertRaisesRegex(ValueError, 'invalid build exit status'):
+				receive_outputs(SimpleNamespace(stdout=wire), {'result'}, False, {}, None,
+					None, False, None, persistent=True)
+			self.assertFalse(Path('result').exists())
 		self.assertFalse(Path('two').exists())

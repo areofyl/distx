@@ -330,6 +330,9 @@ def receive_outputs(proc, requested, verbose, stamps, client, cache, profile, co
 					reconstruction += perf_counter() - start
 			elif kind == 'done':
 				status, digests, timings = args
+				# Only an explicit successful exit status permits publication.
+				if type(status) is not int or not 0 <= status <= 255:
+					raise ValueError('invalid build exit status')
 				if profile:
 					report_time('Worker input validation (included in sync)', timings['validation'])
 					for key, label in [('lookup', 'cache lookup'), ('receive', 'input receive'),
