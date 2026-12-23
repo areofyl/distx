@@ -79,12 +79,19 @@ class Build:
 			self.candidates = load_outputs(self.hints) or []
 		self.automatic = request.mode == 'auto' and not self.parse
 		self.report_only = request.mode == 'report'
-		if self.automatic or self.report_only:
+		self.selected = {}
+		self.history = None
+		if (self.automatic or self.report_only) and request.product_inputs is not None:
 			key = product_key(request.command, self.tools)
-			self.history = tree.project / 'products' / key
-			self.selected = load_outputs(self.history)
+			self.history = tree.project / 'products-v2' / key
+			record = load_outputs(self.history)
+			# Older local copies can still supply delta bytes after an edit.
+			# Only a matching input manifest can restore an unchanged product.
+			previous = record.get('products', {})
 			if self.automatic:
-				self.candidates = sorted(self.selected)
+				self.candidates = sorted(previous)
+			if record.get('inputs') == request.product_inputs:
+				self.selected = previous
 
 	def run(self, command_input, files):
 		request = self.request
@@ -114,8 +121,8 @@ class Build:
 		if status:
 			return
 		products = select_products(root, before, after, files, self.selected, self.tools)
-		if products != self.selected:
-			save_outputs(self.history, products)
+		if self.history is not None and products != self.selected:
+			save_outputs(self.history, {'inputs': self.request.product_inputs, 'products': products})
 		if self.automatic:
 			self.artifacts.update(products)
 			if not self.artifacts:

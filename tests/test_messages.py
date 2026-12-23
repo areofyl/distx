@@ -9,7 +9,7 @@ class WorkspaceMessages(unittest.TestCase):
 		for mode in MODES:
 			request = Request(command=['tool', '', 'a\nb'], requested=['out'], key='k',
 				mode=mode, profile=True, kib=123, files=None, compress='zlib',
-				version='v', generic=True, local_outputs={}, parser=None)
+				version='v', generic=True, local_outputs={}, parser=None, product_inputs=None)
 			decoded = parse_request(json.loads(json.dumps(request)))
 			self.assertEqual(decoded, request)
 			self.assertEqual(decoded.local_outputs, {})

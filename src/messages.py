@@ -4,7 +4,7 @@ from collections import namedtuple
 MODES = ('explicit', 'reuse', 'report', 'auto')
 
 Request = namedtuple('Request', 'key files command requested parser compress version local_outputs '
-	'profile mode kib generic')
+	'profile mode kib generic product_inputs')
 Reply = namedtuple('Reply', 'uploads removed candidates compress reused')
 
 def parse_request(fields):

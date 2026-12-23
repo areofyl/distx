@@ -171,6 +171,48 @@ multiple_outputs() (
 	cmp config.h "$tmp/result"
 )
 multiple_outputs once
+
+# One command may select different products from a config file or stdin.
+product_inputs() (
+	mkdir "$tmp/products-$1"
+	cd "$tmp/products-$1"
+	cat > generate <<'SH'
+set -eu
+read -r target || target=$(cat config)
+if ! test -f "$target"; then
+	printf '%s' "$target" > "$target"
+	chmod +x "$target"
+fi
+SH
+	build_product() {
+		"$distx" build --host example sh generate 2>"$tmp/log"
+	}
+	printf first > config
+	build_product </dev/null
+	mv first "$tmp/saved"
+	build_product </dev/null
+	cmp first "$tmp/saved"
+	mv first "$tmp/saved"
+	printf second > config
+	build_product </dev/null
+	test ! -e first
+	test -x second
+	mv second "$tmp/saved"
+	printf 'third\n' > "$tmp/stdin"
+	build_product < "$tmp/stdin"
+	test ! -e second
+	test -x third
+	mv third "$tmp/saved"
+	printf 'fourth\n' > "$tmp/stdin"
+	build_product < "$tmp/stdin"
+	test ! -e third
+	test -x fourth
+	mv fourth "$tmp/saved"
+	printf 'fifth\n' | build_product
+	test ! -e fourth
+	test -x fifth
+)
+product_inputs once
 for option in --output --reuse-output; do
 	if "$distx" run --host example "$option" a --reuse-output b true </dev/null 2>"$tmp/log"; then exit 1; fi
 	grep -q 'Usage:' "$tmp/log"
@@ -187,6 +229,7 @@ trap '"$distx" disconnect example >/dev/null; rm -rf "$tmp"' EXIT
 content_inputs warm 0
 multiple_outputs connected
 grep -q 'persistent workspace worker' "$tmp/log"
+product_inputs connected
 "$distx" build --generic --verbose --exclude omitted --host example cargo build </dev/null 2>"$tmp/log"
 grep -q 'persistent workspace worker' "$tmp/log"
 grep -q '0 sent,' "$tmp/log"

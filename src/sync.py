@@ -107,15 +107,17 @@ def workspace(manifest, host, receiver, worker=None, client=None, cache=None):
 		version = hashlib.sha256(receiver.encode()).hexdigest() if worker is not None else ''
 		# Only skip the follow-up when we already know the output paths and
 		# the command has no input. Redirected files keep their normal framing.
-		inline = None
-		if worker is not None and outputs and (os.isatty(0) or os.path.samestat(
-				os.fstat(0), os.stat(os.devnull))):
-			inline = known
+		empty_stdin = (worker is not None and os.isatty(0)) or os.path.samestat(
+			os.fstat(0), os.stat(os.devnull))
+		inline = known if worker is not None and outputs and empty_stdin else None
+		# Never read ahead on a command's input stream just to predict outputs.
+		remember = mode in ('auto', 'report') and empty_stdin
 		update = files
-		if worker is not None:
+		if worker is not None or remember:
 			# Exclude mtimes and sort paths so only build inputs affect the digest.
 			payload = json.dumps(files, sort_keys=True, separators=(',', ':')).encode()
 			digest = hashlib.sha256(payload).digest()
+		if worker is not None:
 			snapshot = bytes.fromhex(key) + digest
 			update = cache.manifest_update(snapshot, files, payload)
 		parser = None
@@ -129,7 +131,7 @@ def workspace(manifest, host, receiver, worker=None, client=None, cache=None):
 				mode = 'explicit'
 		header = Request(key=key, files=update, command=command, requested=outputs, parser=parser,
 			compress=compress, version=version, local_outputs=inline, profile=profile,
-			mode=mode, kib=kib, generic=generic)
+			mode=mode, kib=kib, generic=generic, product_inputs=digest.hex() if remember else None)
 		proc.stdin.write(json.dumps(header).encode() + b'\n')
 		if worker is not None:
 			proc.stdin.write(digest)
