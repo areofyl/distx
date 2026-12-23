@@ -3,8 +3,8 @@
 #endif
 
 #include "compiler.h"
-#include "process.h"
-#include "session.h"
+#include "../process.h"
+#include "../session.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -15,8 +15,10 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+static int compile_remote(char *host, char *args[], int count, const struct command_plan *plan);
+
 /* Decide before scheduling so a link never consumes a worker's turn. */
-bool can_distribute(char *args[], int count, struct compilation *compile) {
+bool plan_compilation(char *args[], int count, struct command_plan *plan) {
 	const char *compiler = strrchr(args[0], '/');
 	compiler = compiler ? compiler + 1 : args[0];
 	if (strcmp(compiler, "cc") && strcmp(compiler, "gcc") && strcmp(compiler, "clang"))
@@ -57,8 +59,9 @@ bool can_distribute(char *args[], int count, struct compilation *compile) {
 		return compile_only && !src && dst && !strcmp(args[dst], "/dev/null");
 	if (explicit_language || !compile_only || !src || !dst || !strcmp(args[dst], "-") || !strcmp(args[dst], "/dev/null"))
 		return false;
-	compile->src = src;
-	compile->dst = dst;
+	plan->execute = compile_remote;
+	plan->input = src;
+	plan->output = dst;
 	return true;
 }
 
@@ -176,9 +179,9 @@ static char worker_profile[] =
 	"cleanup();\n"
 	"printf 'DXT:%020d', (now() - $start) * 1000000;\n";
 
-int compile_remote(char *host, char *args[], int count, const struct compilation *compile) {
-	int src = compile->src;
-	int dst = compile->dst;
+static int compile_remote(char *host, char *args[], int count, const struct command_plan *plan) {
+	int src = plan->input;
+	int dst = plan->output;
 	const char *source = args[src];
 	const char *target = args[dst];
 	char *name = strrchr(args[src], '/');

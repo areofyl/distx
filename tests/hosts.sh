@@ -21,3 +21,14 @@ test "$(./distx exec localhost cc -dumpmachine)" = local
 test "$(./distx run --generic --host foo make)" = "foo 'make'"
 test "$(./distx run --generic --host foo cc -c missing.c -o out.o)" = "foo 'cc' '-c' 'missing.c' '-o' 'out.o'"
 test "$(./distx run --host foo --no-sync cc -c missing.c -o out.o)" = "foo 'cc' '-c' 'missing.c' '-o' 'out.o'"
+
+# A supported invocation still takes the file-transfer path through the adapter.
+cat > "$tmp/ssh" <<'EOF'
+#!/bin/sh
+test "$1" = -T && test "$2" = -- && test "$3" = foo || exit 1
+cat
+EOF
+printf source > "$tmp/input.c"
+unset DISTX_REMOTE_CC DISTX_COMPRESS
+./distx run --host foo cc -c "$tmp/input.c" -o "$tmp/result.o"
+cmp "$tmp/input.c" "$tmp/result.o"

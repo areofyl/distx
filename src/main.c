@@ -3,6 +3,7 @@
 #endif
 
 #include "../build/hash.h"
+#include "hooks.h"
 #include "process.h"
 #include "protocol.h"
 #include "scheduler.h"
@@ -46,7 +47,7 @@ int main(int argc, char *argv[]) {
 			"  build      Run any command and return likely build products from the worker\n"
 			"             Looks for executables, libraries and packages. Requires Python 3.\n"
 			"             Remote builds sync the project first.\n"
-			"  connect    Reuse SSH workers for workspace builds, C, exec and ping\n"
+			"  connect    Reuse SSH workers for workspace builds, exec and ping\n"
 			"  disconnect Close the session after the current command\n"
 			"  exec       Execute directly on one host without syncing or interpreting the command\n"
 			"  ping       Measure worker round trips in one session (default 1)\n"
@@ -61,7 +62,7 @@ int main(int argc, char *argv[]) {
 			"\nOptions:\n"
 			"  --host <host>  Run via SSH or use localhost to run locally\n"
 			"  --sync         Sync the current directory before any remote command\n"
-			"  --no-sync      Run directly without workspace sync or compiler handling\n"
+			"  --no-sync      Run directly without workspace sync or adapters\n"
 			"  --generic      Bypass tool detection, argument changes and host mappings. Use --sync with run.\n"
 			"  --tracked      Only send files in the Git index, using their working copies\n"
 			"  --include PATH Only send named files or trees, including generated inputs (repeatable)\n"
@@ -78,24 +79,16 @@ int main(int argc, char *argv[]) {
 			"  --help         Show help\n"
 			"  --version      Show version\n"
 			"\nRemote workspaces (Python 3 on both machines):\n"
-			"  make, gmake, ninja, cargo build/check/test/run and go build/test sync automatically.\n"
 			"  Preview with distx sync --dry-run . before using a trusted host.\n"
-			"  distx build uses Cargo reports for binaries under target/.\n"
 			"  Use distx build --output <path> to override automatic selection.\n"
-			"  For cargo build/check, map SSH hosts to remote executables in ~/.distx/cargo.json\n"
-			"  e.g. {\"builder\":\"/opt/cross/bin/cargo\"}. Explicit Cargo paths take priority.\n"
-			"\nRemote C compilation:\n"
-			"  cc -c file.c -o file.o  Send one source and save the object locally\n"
-			"  make -j12 CC=\"distx run cc\"  Distribute C compilations and link locally\n"
 			"\nEnvironment:\n"
-			"  DISTX_REMOTE_CC  Preprocess locally and use this remote C compiler\n"
-			"  DISTX_REMOTE_CARGO  Override the host mapping for remote cargo build/check\n"
 			"  DISTX_COMPRESS   0 disables workspace compression (on by default)\n"
-			"                 1 also enables zstd for per-file C compilation\n"
 			"  DISTX_DOWNLOAD_KIB  Limit workspace artifact downloads in KiB/s (0 is unlimited)\n"
 			"  DISTX_HOST     Default host unless --host is given\n"
 			"  DISTX_HOSTS    Use available host[/slots] entries (default 1 per host)\n"
 			"                 Example: DISTX_HOSTS=\"localhost/4 foo/8\"");
+		if (tools.help)
+			fputs(tools.help, stdout);
 		return 0;
 	}
 

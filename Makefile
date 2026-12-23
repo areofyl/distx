@@ -7,11 +7,12 @@ PREFIX ?= $(HOME)/.local
 BINDIR ?= $(PREFIX)/bin
 INSTALL ?= install
 
-OBJECTS = build/main.o build/process.o build/compiler.o build/scheduler.o \
-	build/protocol.o build/worker.o build/adapters.o build/session.o build/workspace.o build/scan.o
+OBJECTS = build/main.o build/process.o build/scheduler.o \
+	build/protocol.o build/worker.o build/session.o build/workspace.o build/scan.o
+ADAPTER_OBJECTS = build/compiler.o build/tools.o
 
-distx: $(OBJECTS)
-	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(OBJECTS) $(BLAKE3_LIBS) $(LDLIBS)
+distx: $(OBJECTS) $(ADAPTER_OBJECTS)
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(OBJECTS) $(ADAPTER_OBJECTS) $(BLAKE3_LIBS) $(LDLIBS)
 
 .PHONY: install uninstall
 install: distx
@@ -74,7 +75,6 @@ build/hash.h: check-hash
 
 build/main.o build/scan.o: build/hash.h
 build/scan.o: src/scan.c
-build/adapters.o: src/adapters.c
 build/protocol.o: src/protocol.c
 build/worker.o: src/worker.c
 build/main.o: src/main.c src/process.h src/protocol.h src/scheduler.h src/session.h src/workspace.h
@@ -87,9 +87,14 @@ build/sync.inc: src/embed.py src/sync.py src/artifacts.py src/transfer.py src/re
 	python3 src/embed.py > $@.tmp
 	mv $@.tmp $@
 build/process.o: src/process.c src/process.h
-build/compiler.o: src/compiler.c src/compiler.h src/process.h src/session.h
-build/adapters.o build/scheduler.o: src/adapters.h
-build/scheduler.o: src/scheduler.c src/scheduler.h src/compiler.h src/process.h src/workspace.h
+build/main.o build/scheduler.o: src/hooks.h
+build/compiler.o: src/adapters/compiler.c src/process.h src/session.h
+build/tools.o: src/adapters/tools.c
+$(ADAPTER_OBJECTS): src/hooks.h src/adapters/compiler.h
+	@mkdir -p build
+	name=$(@F); $(CC) $(CPPFLAGS) $(CFLAGS) -c src/adapters/$${name%.o}.c -o $@
+
+build/scheduler.o: src/scheduler.c src/scheduler.h src/process.h src/workspace.h
 build/protocol.o build/worker.o: src/protocol.h
 build/session.o: src/session.c src/session.h src/process.h src/protocol.h src/workspace.h
 
@@ -121,7 +126,7 @@ $(TEST_OBJECTS): tests/test.c distx
 
 # Keep saved benchmark inputs and measurements in .distx-test subdirectories.
 clean:
-	$(RM) distx $(OBJECTS) build/hash.h build/hash.h.tmp build/sync.inc build/sync.inc.tmp build/chunks.so build/distx-worker
+	$(RM) distx $(OBJECTS) $(ADAPTER_OBJECTS) build/hash.h build/hash.h.tmp build/sync.inc build/sync.inc.tmp build/chunks.so build/distx-worker
 	$(RM) test test.o test-arm.o test.bc returned.o
 	$(RM) $(TEST_OBJECTS) .distx-test/check
 	$(RM) .distx-test/bench-*.o .distx-test/bench-*.c .distx-test/benchmark
