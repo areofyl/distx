@@ -46,7 +46,7 @@ test-chunks: build/chunks.so
 
 build/main.o: src/process.h src/protocol.h src/scheduler.h src/session.h src/workspace.h
 build/workspace.o build/scan.o: CPPFLAGS += $(BLAKE3_CFLAGS)
-build/scan.o: src/scan.h
+build/main.o build/session.o build/scheduler.o build/scan.o: src/scan.h
 build/workspace.o: src/scan.h src/workspace.h src/process.h src/session.h build/sync.inc
 
 # Embed the helper so a standalone distx binary can run it on both machines.

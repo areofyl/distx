@@ -23,8 +23,13 @@ def read_manifest(fd):
 	with os.fdopen(fd, 'rb') as stream:
 		files = json.loads(os.fsdecode(stream.read()))
 	# Strip local-only timestamps before comparing or sending the manifest.
-	times = {name: info.pop() for name, info in files.items()}
-	return files, times
+	times, inputs = {}, set()
+	for name, info in files.items():
+		seconds, nanos, selected = info.pop()
+		times[name] = (seconds, nanos)
+		if selected:
+			inputs.add(name)
+	return files, times, inputs
 
 def send_file(stream, name, size, mtime, compress):
 	with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW), 'rb') as f:
@@ -77,7 +82,7 @@ def workspace(manifest, host, flags, output, command, receiver, worker=None, cli
 	discover = bool(flags & 8)
 	if profile:
 		start = perf_counter()
-	files, times = read_manifest(manifest)
+	files, times, inputs = read_manifest(manifest)
 	if output:
 		output = str(output_path(output))
 		files.pop(output, None)
@@ -88,7 +93,7 @@ def workspace(manifest, host, flags, output, command, receiver, worker=None, cli
 	# Previously returned binaries in the project root must not be uploaded
 	# as sources on the next sync, even when the caller switches commands.
 	automatic = bool(flags & 16) and not cargo
-	installed = InstalledOutputs(key, files, automatic)
+	installed = InstalledOutputs(key, files, automatic, inputs)
 	if not automatic:
 		installed = None
 	compress = compression_mode('zstd') if os.environ.get('DISTX_COMPRESS') != '0' else None

@@ -16,24 +16,24 @@
 #include <unistd.h>
 
 static int usage(const char *program) {
-	fprintf(stderr, "Usage: %s run [--verbose] [--profile] [--sync|--no-sync] [--output <path>|--reuse-output <path>] [--host <host>] <command> [args...]\n", program);
-	fprintf(stderr, "       %s build [--verbose] [--profile] [--report-only|--output <path>] [--host <host>] <command> [args...]\n", program);
+	fprintf(stderr, "Usage: %s run [filters] [--verbose] [--profile] [--sync|--no-sync] [--output <path>|--reuse-output <path>] [--host <host>] <command> [args...]\n", program);
+	fprintf(stderr, "       %s build [filters] [--verbose] [--profile] [--report-only|--output <path>] [--host <host>] <command> [args...]\n", program);
 	fprintf(stderr, "       %s connect|disconnect <host>\n", program);
 	fprintf(stderr, "       %s exec <host> <command> [args...]\n", program);
 	fprintf(stderr, "       %s ping <host> [-c count]\n", program);
-	fprintf(stderr, "       %s sync --dry-run <directory>\n", program);
+	fprintf(stderr, "       %s sync --dry-run [filters] <directory>\n", program);
 	fprintf(stderr, "       %s worker\n", program);
 	return 1;
 }
 
 int main(int argc, char *argv[]) {
 	if (argc == 2 && strcmp(argv[1], "--help") == 0) {
-		puts("Usage: distx run [--verbose] [--profile] [--sync|--no-sync] [--output <path>|--reuse-output <path>] [--host <host>] <command> [args...]\n"
-			"       distx build [--verbose] [--profile] [--report-only|--output <path>] [--host <host>] <command> [args...]\n"
+		puts("Usage: distx run [filters] [--verbose] [--profile] [--sync|--no-sync] [--output <path>|--reuse-output <path>] [--host <host>] <command> [args...]\n"
+			"       distx build [filters] [--verbose] [--profile] [--report-only|--output <path>] [--host <host>] <command> [args...]\n"
 			"       distx connect|disconnect <host>\n"
 			"       distx exec <host> <command> [args...]\n"
 			"       distx ping <host> [-c count]\n"
-			"       distx sync --dry-run <directory>\n"
+			"       distx sync --dry-run [filters] <directory>\n"
 			"       distx worker\n"
 			"\nCommands:\n"
 			"  run        Execute a command\n"
@@ -50,6 +50,10 @@ int main(int argc, char *argv[]) {
 			"  --host <host>  Run via SSH or use localhost to run locally\n"
 			"  --sync         Sync the current directory before any remote command\n"
 			"  --no-sync      Run remotely without synchronizing the workspace\n"
+			"  --tracked      Only send files in the Git index, using their working copies\n"
+			"  --include PATH Only send named files or trees, including generated inputs (repeatable)\n"
+			"  --exclude PATH Omit a file or tree, even if tracked or included (repeatable)\n"
+			"                 Filters imply sync. Use relative paths. Git ignores and private exclusions still apply.\n"
 			"  --report-only  With build, list regular file changes without downloading anything\n"
 			"  --output <path>  Sync and return only this workspace-relative file after success\n"
 			"  --reuse-output <path>  Like --output, but a connected worker may skip a repeated build\n"
@@ -90,9 +94,6 @@ int main(int argc, char *argv[]) {
 	if (argc == 2 && strcmp(argv[1], "worker") == 0)
 		return run_worker();
 
-	if (argc == 4 && !strcmp(argv[1], "sync") && !strcmp(argv[2], "--dry-run"))
-		return preview_workspace(argv[3]);
-
 	if (argc == 3 && (!strcmp(argv[1], "connect") || !strcmp(argv[1], "disconnect"))) {
 		if (!*argv[2] || argv[2][0] == '-')
 			return usage(argv[0]);
@@ -120,17 +121,28 @@ int main(int argc, char *argv[]) {
 		return worker_session(argv[2], count, NULL, STDIN_FILENO, STDOUT_FILENO);
 	}
 
+	bool preview = argc >= 4 && !strcmp(argv[1], "sync") && !strcmp(argv[2], "--dry-run");
 	bool build = argc >= 3 && !strcmp(argv[1], "build");
-	if (argc < 3 || (!build && strcmp(argv[1], "run") != 0))
+	if (argc < 3 || (!preview && !build && strcmp(argv[1], "run") != 0))
 		return usage(argv[0]);
 
 	bool verbose = false, reuse = false;
 	enum sync_mode sync = build ? SYNC_BUILD : SYNC_AUTO;
 	char *host = NULL;
 	char *output = NULL;
-	int i = 2;
+	struct selection files = {0};
+	int i = preview ? 3 : 2;
 	while (i < argc) {
-		if (strcmp(argv[i], "--verbose") == 0) {
+		if (!strcmp(argv[i], "--tracked")) {
+			files.tracked_only = true;
+			i++;
+		} else if (!strcmp(argv[i], "--include") || !strcmp(argv[i], "--exclude")) {
+			if (i + 1 == argc || select_path(&files, argv[i+1], !strcmp(argv[i], "--exclude")))
+				return usage(argv[0]);
+			i += 2;
+		} else if (preview) {
+			break;
+		} else if (strcmp(argv[i], "--verbose") == 0) {
 			verbose = true;
 			i++;
 		} else if (!strcmp(argv[i], "--sync") || !strcmp(argv[i], "--no-sync")) {
@@ -162,10 +174,18 @@ int main(int argc, char *argv[]) {
 			break;
 		}
 	}
-	if (i == argc || (output && sync == SYNC_OFF))
+	if (preview) {
+		int status = i + 1 == argc ? preview_workspace(argv[i], &files) : usage(argv[0]);
+		free(files.rules);
+		return status;
+	}
+	bool filtered = files.count || files.tracked_only;
+	if (i == argc || ((filtered || output) && sync == SYNC_OFF))
 		return usage(argv[0]);
 
-	if (build && output)
+	if ((build && output) || (filtered && sync == SYNC_AUTO))
 		sync = SYNC_ON;
-	return run_job(host, &argv[i], argc - i, verbose, sync, output, reuse);
+	int status = run_job(host, &argv[i], argc - i, verbose, sync, output, reuse, &files);
+	free(files.rules);
+	return status;
 }

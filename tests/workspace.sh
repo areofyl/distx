@@ -174,6 +174,37 @@ remote --no-sync make > "$tmp/result"
 test "$(cat "$tmp/result")" = plain
 if grep -q 'Sync:' "$tmp/log"; then exit 1; fi
 
+# Preview and transfer share the same literal, project-relative selection.
+(
+	mkdir -p "$tmp/filters/build" "$tmp/filters/src" "$tmp/filters/src2"
+	cd "$tmp/filters"
+	printf library > build/libfoo.a
+	printf public > src/main
+	printf private > 'src/local notes'
+	printf unrelated > src2/other
+	printf secret > .env
+	"$distx" sync --dry-run --include src/ --include ./build --exclude 'src/local notes' . > "$tmp/preview"
+	cut -c67- "$tmp/preview" > "$tmp/paths"
+	printf 'build/libfoo.a\nsrc/main\n' | cmp - "$tmp/paths"
+	remote --include src --include build/libfoo.a --exclude 'src/local notes' \
+		sh -ec 'test ! -e src2; test ! -e "src/local notes"; cat build/libfoo.a src/main' > "$tmp/result"
+	test "$(cat "$tmp/result")" = librarypublic
+	for invalid in ../foo /tmp src/../main .env missing; do
+		if remote --include "$invalid" true; then exit 1; fi
+	done
+	if remote --tracked true; then exit 1; fi
+	if remote --no-sync --include src true; then exit 1; fi
+	git init -q
+	git add src/main build/libfoo.a
+	printf updated > src/main
+	"$distx" build --tracked --exclude build --host test-host --report-only \
+		sh -ec 'test ! -e build/libfoo.a; test ! -e "src/local notes"; cat src/main' \
+		</dev/null > "$tmp/result" 2> "$tmp/log"
+	test "$(cat "$tmp/result")" = updated
+	printf 'src2/\n' > .gitignore
+	if remote --include src2 true; then exit 1; fi
+)
+
 # Discovery runs arbitrary commands and reports only changes made after sync.
 (
 	mkdir "$tmp/discovery"

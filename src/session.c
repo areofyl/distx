@@ -196,7 +196,7 @@ static void serve_session(char *host, int listener, const char *path, int ready)
 				disconnect = client;
 				break;
 			}
-			if (op == 'J' || op == 'L' || op == 'A') {
+			if (op == 'F') {
 				if (workspace < 0)
 					helper = start_worker(host, &workspace, listener, client, true);
 				if (workspace >= 0 && (pass_channel(workspace, client) < 0 ||

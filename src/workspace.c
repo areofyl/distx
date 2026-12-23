@@ -107,7 +107,7 @@ static int run_helper(char *args[], char *prefix[], size_t start) {
 	return status;
 }
 
-static int process_workspace(char *host, char *args[], unsigned options, char *output) {
+static int process_workspace(char *host, char *args[], unsigned options, char *output, struct selection *files) {
 	FILE *manifest = tmpfile();
 	if (!manifest) {
 		perror("workspace manifest");
@@ -115,7 +115,7 @@ static int process_workspace(char *host, char *args[], unsigned options, char *o
 	}
 	int status = 1;
 	double scan = profiling() ? now_ms() : 0;
-	if (scan_workspace(".", manifest))
+	if (scan_workspace(".", manifest, files))
 		goto done;
 	if (profiling())
 		report_time("Local workspace scan", scan);
@@ -133,8 +133,8 @@ static int process_workspace(char *host, char *args[], unsigned options, char *o
 		S_ISFIFO(input.st_mode) || S_ISSOCK(input.st_mode);
 	if (!streaming) {
 		double start = now_ms();
-		char request = options & WORKSPACE_AUTO_OUTPUTS ? 'A' : options & WORKSPACE_DISCOVER ? 'L' : 'J';
-		int session = open_workspace(host, fileno(manifest), request);
+		/* Require a helper that understands explicit inputs in the manifest. */
+		int session = open_workspace(host, fileno(manifest), 'F');
 		if (session != -1) {
 			if (session < 0)
 				perror("workspace descriptors");
@@ -164,11 +164,11 @@ done:
 	return status;
 }
 
-int preview_workspace(const char *directory) {
-	return scan_workspace(directory, NULL);
+int preview_workspace(const char *directory, struct selection *files) {
+	return scan_workspace(directory, NULL, files);
 }
 
-int run_workspace(char *host, char *args[], unsigned flags, char *output) {
+int run_workspace(char *host, char *args[], unsigned flags, char *output, struct selection *files) {
 	char path[PATH_MAX];
 	struct stat cwd, home;
 	const char *dir = getenv("HOME");
@@ -191,5 +191,5 @@ int run_workspace(char *host, char *args[], unsigned flags, char *output) {
 		char *prefix[] = {"python3", "-I", "-c", sync_helper, "--local"};
 		return run_helper(args, prefix, sizeof(prefix) / sizeof(*prefix));
 	}
-	return process_workspace(host, args, flags, output);
+	return process_workspace(host, args, flags, output, files);
 }

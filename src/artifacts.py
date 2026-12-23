@@ -78,11 +78,11 @@ def artifact_stamp(st):
 
 class InstalledOutputs:
 	"""Only replace files the client installed and the user left untouched."""
-	def __init__(self, key, inputs, automatic):
+	def __init__(self, key, inputs, automatic, selected):
 		self.path = Path.home() / '.distx' / 'outputs' / key
 		self.stamps = {}
 		for name, expected in load_outputs(self.path).items():
-			if not eligible(name):
+			if not eligible(name) or name in selected:
 				continue
 			try:
 				current = artifact_stamp(os.lstat(name))

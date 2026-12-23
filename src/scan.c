@@ -20,7 +20,53 @@
 struct index_paths {
 	char **names;
 	size_t count;
+	struct selection *files;
 };
+
+int select_path(struct selection *files, const char *name, bool exclude) {
+	while (!strncmp(name, "./", 2))
+		name += 2;
+	size_t n = strlen(name);
+	while (n && name[n-1] == '/')
+		n--;
+	if (!n || *name == '/' || *name == '-' || strstr(name, "//"))
+		return -1;
+	for (const char *p = name; p && *p; ) {
+		size_t length = strcspn(p, "/");
+		if ((length == 1 && p[0] == '.') || (length == 2 && !strncmp(p, "..", 2)))
+			return -1;
+		p = p[length] ? p + length + 1 : NULL;
+	}
+	struct path_rule *rules = realloc(files->rules, (files->count + 1) * sizeof(*rules));
+	if (!rules)
+		return -1;
+	files->rules = rules;
+	rules[files->count++] = (struct path_rule){name, n, exclude, false};
+	files->limited |= !exclude;
+	return 0;
+}
+
+/* Literal paths also match descendants. Never descend into an excluded
+ * tree, even if an include names something beneath it. */
+static bool selected(struct selection *files, const char *name, bool directory, bool mark) {
+	bool include = !files->limited;
+	size_t n = strlen(name);
+	for (size_t i = 0; i < files->count; i++) {
+		struct path_rule *rule = &files->rules[i];
+		size_t len = rule->length;
+		if (n >= len && !memcmp(name, rule->name, len) && (n == len || name[len] == '/')) {
+			if (rule->exclude)
+				return false;
+			if (mark)
+				rule->matched = true;
+			include = true;
+		} else if (directory && !rule->exclude && len > n &&
+				!memcmp(name, rule->name, n) && rule->name[n] == '/') {
+			include = true;
+		}
+	}
+	return include;
+}
 
 static int compare_names(const void *a, const void *b) {
 	return strcmp(*(const char *const *)a, *(const char *const *)b);
@@ -136,8 +182,8 @@ static int hash_file(const char *path, const char *relative, FILE *manifest, boo
 	*first = false;
 	write_name(manifest, relative);
 	/* Keep timestamps separate from the three fields sent to the worker. */
-	if (fprintf(manifest, ":[\"%s\",%d,%jd,[%jd,%ld]]", hash, executable, (intmax_t)st.st_size,
-		(intmax_t)st.st_mtim.tv_sec, st.st_mtim.tv_nsec) < 0 || ferror(manifest)) {
+	if (fprintf(manifest, ":[\"%s\",%d,%jd,[%jd,%ld,%d]]", hash, executable, (intmax_t)st.st_size,
+		(intmax_t)st.st_mtim.tv_sec, st.st_mtim.tv_nsec, input) < 0 || ferror(manifest)) {
 		perror("workspace manifest");
 		return 1;
 	}
@@ -184,11 +230,16 @@ static int scan_directory(char path[PATH_MAX], size_t prefix, FILE *paths,
 			status = 1;
 			break;
 		}
-		if (S_ISDIR(st.st_mode)) {
+		bool directory = S_ISDIR(st.st_mode);
+		struct selection *files = index->files;
+		if (!selected(files, path + prefix, directory, false))
+			continue;
+		if (directory) {
 			bool skip = generated || build_directory(name);
-			if (!skip || tracked(index, path + prefix, true))
+			if ((!files->tracked_only && (!skip || files->limited)) || tracked(index, path + prefix, true))
 				status = scan_directory(path, prefix, paths, index, skip);
-		} else if (S_ISREG(st.st_mode) && ((!generated && !generated_file(name)) ||
+		} else if (S_ISREG(st.st_mode) && ((!files->tracked_only &&
+				(files->limited || (!generated && !generated_file(name)))) ||
 				tracked(index, path + prefix, false))) {
 			if (fprintf(paths, "%s%c", path + prefix, 0) < 0) {
 				perror("workspace paths");
@@ -320,8 +371,16 @@ static int hash_inputs(const char *directory, FILE *paths, FILE *ignored, FILE *
 			continue;
 		}
 		memcpy(path + prefix, name, length);
-		if (hash_file(path, name, manifest, &first, tracked(index, name, false)))
+		selected(index->files, name, false, true);
+		if (hash_file(path, name, manifest, &first, index->files->limited || tracked(index, name, false)))
 			goto done;
+	}
+	for (size_t i = 0; i < index->files->count; i++) {
+		struct path_rule *rule = &index->files->rules[i];
+		if (!rule->exclude && !rule->matched) {
+			fprintf(stderr, "distx: no eligible input matches --include %s\n", rule->name);
+			goto done;
+		}
 	}
 	if (next >= 0 || !feof(ignored) || !feof(paths)) {
 		fprintf(stderr, "distx: incomplete workspace path filter\n");
@@ -338,7 +397,7 @@ done:
 	return status;
 }
 
-int scan_workspace(const char *directory, FILE *manifest) {
+int scan_workspace(const char *directory, FILE *manifest, struct selection *files) {
 	char path[PATH_MAX];
 	size_t length = strlen(directory);
 	if (!length || length >= sizeof(path)) {
@@ -346,7 +405,7 @@ int scan_workspace(const char *directory, FILE *manifest) {
 		return 1;
 	}
 	memcpy(path, directory, length + 1);
-	struct index_paths index = {0};
+	struct index_paths index = {.files = files};
 	FILE *paths = tmpfile();
 	FILE *ignored = tmpfile();
 	int status = 1;
@@ -355,6 +414,10 @@ int scan_workspace(const char *directory, FILE *manifest) {
 		goto done;
 	}
 	int git = in_worktree(directory);
+	if (files->tracked_only && !git) {
+		fprintf(stderr, "distx: --tracked requires a Git worktree\n");
+		goto done;
+	}
 	if (git < 0 || (git && (git_paths(directory, paths, ignored, true) ||
 			load_index(ignored, &index) || ftruncate(fileno(ignored), 0) || fseek(ignored, 0, SEEK_SET)))) {
 		fprintf(stderr, "distx: cannot check ignored files or read the Git index\n");
