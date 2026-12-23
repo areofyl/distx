@@ -19,8 +19,26 @@ def install(root, name):
 		with os.fdopen(os.open(leaf, flags, 0o700 if data[0] else 0o600, dir_fd=fd), 'wb') as out:
 			out.write(data[1:])
 
-def lookup(conn, root, available, fetched):
+def catalog(names):
+	# Index direct children only. Listing the root must not fetch the tree.
+	folders = {}
+	for name in names:
+		folder, _, _ = name.rpartition('/')
+		folders.setdefault(folder, []).append(name)
+	children = {}
+	for folder in folders:
+		while folder:
+			base, _, _ = folder.rpartition('/')
+			entries = children.setdefault(base, set())
+			if folder in entries:
+				break
+			entries.add(folder)
+			folder = base
+	return folders, children
+
+def lookup(conn, root, available, fetched, index):
 	conn.settimeout(10)
+	kind = conn.recv(1)
 	packet = bytearray()
 	while not packet.endswith(b'\0'):
 		block = conn.recv(8192)
@@ -28,20 +46,36 @@ def lookup(conn, root, available, fetched):
 			return False
 		packet.extend(block)
 	path = os.path.normpath(os.fsdecode(bytes(packet[:-1])))
-	if not path.startswith(root + '/'):
+	if path != root and not path.startswith(root + '/'):
 		return False
 	name = path[len(root) + 1:]
-	if name not in available:
+	if kind == b'D' and index:
+		folders, children = index
+		if name not in folders and name not in children:
+			return False
+		for folder in children.get(name, ()):
+			with parent(root, folder + '/leaf', create=True):
+				pass
+		wanted = folders.get(name, ())
+	elif kind == b'F' and name in available:
+		wanted = [name]
+	else:
 		return False
+
 	# Multiple processes can miss the same input before the first reply.
-	if name not in fetched:
-		print(json.dumps(['fetch', name]), flush=True)
-		install(root, name)
-		fetched.add(name)
+	missing = [entry for entry in wanted if entry not in fetched]
+	if missing:
+		print(json.dumps(['fetch', missing]), flush=True)
+		for entry in missing:
+			install(root, entry)
+		fetched.update(missing)
 	return True
 
-def execute(root, listener, library, command, available, fetched):
+def execute(root, listener, library, command, available, fetched, index):
 	env = dict(os.environ, LD_PRELOAD=str(library), DISTX_PROBE_SOCKET=listener.getsockname())
+	env.pop('DISTX_PROBE_LISTINGS', None)
+	if index:
+		env['DISTX_PROBE_LISTINGS'] = '1'
 	start = monotonic()
 	probes = 0
 	with subprocess.Popen(command, cwd=root, env=env, stdin=subprocess.DEVNULL,
@@ -52,7 +86,7 @@ def execute(root, listener, library, command, available, fetched):
 					continue
 				with listener.accept()[0] as conn:
 					probes += 1
-					found = lookup(conn, root, available, fetched)
+					found = lookup(conn, root, available, fetched, index)
 					try:
 						conn.sendall(b'Y' if found else b'N')
 					except BrokenPipeError:
@@ -63,8 +97,9 @@ def execute(root, listener, library, command, available, fetched):
 	return child.returncode, probes, monotonic() - start
 
 def main():
-	names, seed, command, result = json.loads(receive(sys.stdin.buffer))
+	names, seed, command, result, listings = json.loads(receive(sys.stdin.buffer))
 	available = set(names)
+	index = catalog(names) if listings else None
 	with tempfile.TemporaryDirectory(dir='.') as work, tempfile.TemporaryDirectory(dir='/tmp') as ipc:
 		base = Path(work).resolve()
 		library = base / 'probe.so'
@@ -80,7 +115,7 @@ def main():
 		with socket.socket(socket.AF_UNIX) as listener:
 			listener.bind(ipc + '/requests')
 			listener.listen(128)
-			status, probes, elapsed = execute(str(root), listener, library, command, available, fetched)
+			status, probes, elapsed = execute(str(root), listener, library, command, available, fetched, index)
 		digest = None
 		if not status and result:
 			with parent(root, result) as (fd, leaf):

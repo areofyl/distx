@@ -32,3 +32,5 @@ if python3 -B "$run" --host "$host" -- cc -x c -E .env; then
 	echo 'excluded file was readable' >&2
 	exit 1
 fi
+probe --directories -- "$make" result
+grep -q '"fetched": 4,' "$tmp/log"

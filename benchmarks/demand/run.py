@@ -56,24 +56,28 @@ def run(args):
 	scanned = monotonic()
 	worker = [DISTX, 'run', '--sync', '--generic', '--host', args.host, 'python3', '-B', 'worker.py']
 	with subprocess.Popen(worker, cwd=HERE / 'worker', stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
-		request = json.dumps([list(paths), seed, args.command, args.result]).encode()
+		request = json.dumps([list(paths), seed, args.command, args.result, args.directories]).encode()
 		manifest = send(proc.stdin, request)
 		initial = sum(upload(proc.stdin, paths, name) for name in seed)
 		proc.stdin.flush()
 		fetched = set()
+		requests = 0
 		sent = 0
 		for line in proc.stdout:
 			event, *fields = json.loads(line)
 			if event == 'done':
 				status, probes, elapsed, digest = fields
 				break
-			if event != 'fetch' or len(fields) != 1 or fields[0] not in paths or fields[0] in fetched:
+			if event != 'fetch' or len(fields) != 1 or not isinstance(fields[0], list) or not fields[0]:
 				raise ValueError('invalid demand request')
-			name, = fields
-			fetched.add(name)
-			if args.verbose:
-				print('fetch', repr(name), file=sys.stderr)
-			sent += upload(proc.stdin, paths, name)
+			requests += 1
+			for name in fields[0]:
+				if not isinstance(name, str) or name not in paths or name in fetched:
+					raise ValueError('invalid demand path')
+				fetched.add(name)
+				if args.verbose:
+					print('fetch', repr(name), file=sys.stderr)
+				sent += upload(proc.stdin, paths, name)
 			proc.stdin.flush()
 		else:
 			raise RuntimeError('worker did not finish')
@@ -81,7 +85,7 @@ def run(args):
 		if proc.wait():
 			raise RuntimeError('worker failed')
 	print(json.dumps(dict(status=status, eligible=len(paths), manifest_bytes=manifest,
-		seed_files=len(seed), seed_bytes=initial, probes=probes, fetched=len(fetched),
+		seed_files=len(seed), seed_bytes=initial, probes=probes, requests=requests, fetched=len(fetched),
 		fetched_bytes=sent, scan_s=round(scanned-start, 4), command_s=elapsed,
 		total_s=round(monotonic()-start, 4), sha256=digest)))
 	return status if status >= 0 else 128 - status
@@ -91,6 +95,7 @@ if __name__ == '__main__':
 	parser.add_argument('--host', required=True)
 	parser.add_argument('--seed', type=Path, help='optional list of inputs to send up front')
 	parser.add_argument('--result', help='report the SHA-256 of this worker output')
+	parser.add_argument('--directories', action='store_true', help='fetch direct children on directory listing')
 	parser.add_argument('--verbose', action='store_true')
 	parser.add_argument('command', nargs='+')
 	try:
