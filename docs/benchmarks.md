@@ -73,7 +73,7 @@ The timed commands measure an unchanged build and a forced rebuild.
 Use `--output` to ensure Make runs each time.
 Add `--profile` to a separate run to see where time goes.
 
-For a distcc comparison, follow the [zlib setup and commands](../benchmarks/zlib.md#how-to-repeat-the-comparison) and the [recorded trial order](../benchmarks/recheck.md#how-we-measured).
+For a distcc comparison, follow the [zlib setup and commands](../benchmarks/zlib.md#how-to-repeat-the-comparison) and the [recorded trial order](../benchmarks/recheck.md#how-i-measured).
 Keep a separate build tree for each tool, alternate which goes first and keep slow runs.
 Check that the resulting programs work outside the timed interval.
 Include a local build if you want to know whether distributing the work saves time.

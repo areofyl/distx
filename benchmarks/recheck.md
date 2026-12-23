@@ -57,27 +57,27 @@ second despite medians close to 200 ms.
 The fresh debug build was timed once per tool. Repeated source edits
 took 0.305–1.375 s with distx and 0.56–5.08 s with distcc.
 
-## How we measured
+## How I measured
 
-We compared distx `e51192c` and distcc 3.4 with eight jobs on one OpenBSD
+I compared distx `e51192c` and distcc 3.4 with eight jobs on one OpenBSD
 amd64 M900 over Tailscale. The client ran Linux on AArch64. Both used
 the worker's AArch64 Linux cross compiler for C compilation. Distcc used
 eight remote slots, LZO and no local fallback. Make, preprocessing and
 linking or archiving ran locally with distcc. Connected distx ran the
 build on the worker with compression and the optional C chunk library
-enabled at both ends. We established the SSH session and started the
+enabled at both ends. I established the SSH session and started the
 workspace helper before timing.
 
 Wall time runs from command launch until the output is available on
 the client. Fresh builds used new workspaces. OS caches stayed enabled.
-We kept slow runs and ran the two tools sequentially. File bytes count
+I kept slow runs and ran the two tools sequentially. File bytes count
 distcc's compressed preprocessed input and object records, or distx's
 workspace uploads and artifact downloads. They exclude control traffic,
 manifests, signature metadata and transport overhead.
 
 ### zlib 1.4
 
-We used the [zlib Makefile](zlib.md#how-to-repeat-the-comparison) with
+I used the [zlib Makefile](zlib.md#how-to-repeat-the-comparison) with
 `-O2 -fPIC -DHAVE_UNISTD_H -D_FORTIFY_SOURCE=2`. Six rounds alternated
 which tool went first. Each round started fresh, repeated without edits
 twice, appended a comment to `zutil.c`, then replaced the original file's
@@ -93,13 +93,13 @@ but matched after stripping debug information.
 
 ### Git 2.56.1
 
-We built the `git` target with `-O0 -g0 -fPIE -fstack-protector-strong
+I built the `git` target with `-O0 -g0 -fPIE -fstack-protector-strong
 -D_FORTIFY_SOURCE=0`, Linux AArch64 platform settings and header
-dependency tracking. We disabled gettext, curl, Rust, Tcl/Tk, Perl and
+dependency tracking. I disabled gettext, curl, Rust, Tcl/Tk, Perl and
 OpenSSL. One priming build per tool followed the fresh builds
-to populate the local output fingerprints and remote signatures. We
+to populate the local output fingerprints and remote signatures. I
 alternated tool order for six unchanged pairs and eight edits toggling
-the `-bench` suffix in `version.c`. We forced recompilation with `-B`.
+the `-bench` suffix in `version.c`. I forced recompilation with `-B`.
 
 The second round used two more fresh directories and reversed the
 fresh and forced build order. Only the first round included incremental
@@ -109,8 +109,8 @@ edits. Priming runs are excluded from the CSV and medians. In the CSV,
 the first and second repeats, `same` is a comment edit and `header`
 is a forced rebuild with a changed header.
 
-The Git executables differed between tools. We checked the version,
-architecture and Makefile hash for each build. We also checked the version
+The Git executables differed between tools. I checked the version,
+architecture and Makefile hash for each build. I also checked the version
 suffix after each edit. After each round, each executable read a commit
 made by the other, passed `git fsck --full` and reported a clean worktree.
 The checks do not establish full functional equivalence.

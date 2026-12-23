@@ -3,7 +3,7 @@
 On this pair of machines, local compilation had the lowest median time for
 every build that required compilation. Among the remote options, distcc was
 faster on first builds and one-file edits. The distx workspace was faster
-when we forced a full rebuild of a project already on the worker.
+when I forced a full rebuild of a project already on the worker.
 
 ## Median wall time
 
@@ -37,7 +37,7 @@ This sample does not establish a consistent advantage for changed builds.
 - With no edits, local Make could decide immediately that the build was
   current. Distx still scanned files, launched the remote helper over SSH,
   ran Make and checked the output. No artifact data crossed the network.
-- To measure the cost of a download, we also removed only the local distx
+- To measure the cost of a download, I also removed only the local distx
   archive after a forced rebuild. With the worker already up to date,
   retrieving the missing archive took 1.140 seconds by median, versus
   0.193 seconds with a matching archive. These are separate runs using
@@ -66,7 +66,7 @@ build:
 
 The archive SHA-256 for the source tarball `zlib-1.4.tar.xz` was
 `4f11c512053d7bab8d9e9b89bde3575add3e4c50a383b42ef6cb837035fc5a7c`.
-The worker had the cross-compiler but lacked Linux libc headers. We staged
+The worker had the cross-compiler but lacked Linux libc headers. I staged
 the 96 required headers from the client's `/usr/include` once, preserving
 their paths under a temporary directory. This toolchain setup was outside
 the timed builds. Set `headers` below to that absolute directory on the worker.
@@ -88,20 +88,20 @@ distx run --verbose --host "$worker" --output build/libz.a gmake -j8 -s \
 
 Each timing starts before launching the command and stops when it exits with
 the archive available locally. Five trials rotated which mode ran first.
-Fresh workspaces had no build products. We left OS caches and SSH connection
+Fresh workspaces had no build products. I left OS caches and SSH connection
 reuse enabled. Distcc preprocessed and archived locally and logged remote
 compilations. Distx ran Make and the archiver remotely. The benchmark covers
 the workspace architecture, separate from distx's per-file C compiler wrapper.
 
-Within each trial we ran a clean build, repeated it with no edits, appended a
+Within each trial I ran a clean build, repeated it with no edits, appended a
 comment to `zutil.c`, then replaced the original file's `"file error"` string
-with `"file issue"`. Next we forced a rebuild with `-B`. For distx only, we then
+with `"file issue"`. Next I forced a rebuild with `-B`. For distx only, I then
 deleted the local archive and repeated the command without `-B` to measure an
-artifact download with a warm worker. In a final pass we changed
+artifact download with a warm worker. In a final pass I changed
 `ZLIB_VERSION` in `zlib.h` from `"1.4"` to `"1.4-bench"` and used `-B` for
 every mode. This Makefile does not automatically track headers.
 
-After every timed command we linked and ran zlib's `test/example.c` against
+After every timed command I linked and ran zlib's `test/example.c` against
 the resulting static archive locally. All 95 checks passed. Every paired
 distcc and distx archive had the same SHA-256. The native toolchain produced
 different bytes and passed the same tests.

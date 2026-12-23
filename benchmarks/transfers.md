@@ -50,11 +50,11 @@ this protocol, so its payload columns are blank in the [raw data](transfers.csv)
 
 ## Method
 
-We repeated the [zlib build procedure](zlib.md#how-to-repeat-the-comparison)
+I repeated the [zlib build procedure](zlib.md#how-to-repeat-the-comparison)
 with the same client, worker, compiler options and eight jobs. Each of five
 rounds rotated the starting mode across local Make, distcc 3.4 with LZO,
 previous distx and new distx. Each mode started with a fresh project directory.
-The six cases ran in table order. We omitted the missing-archive control from
+The six cases ran in table order. I omitted the missing-archive control from
 the earlier experiment and moved the header edit into each round.
 
 Wall time included starting the build and returning the archive. Both distx
