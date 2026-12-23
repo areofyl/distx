@@ -3,7 +3,7 @@
 
 #include <stdbool.h>
 
-int open_workspace(char *host, int manifest);
+int open_workspace(char *host, int manifest, bool discover);
 int manage_session(char *host, bool start);
 int worker_session(char *host, int count, char **args, int input, int output);
 

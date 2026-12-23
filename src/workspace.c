@@ -91,7 +91,23 @@ static int connected_workspace(int fd, char *args[], const char *flags, char *ou
 	return status;
 }
 
-static int process_workspace(char *host, char *args[], bool verbose, char *output, bool reuse) {
+static int run_helper(char *args[], char *prefix[], size_t start) {
+	size_t count = 0;
+	while (args[count])
+		count++;
+	char **command = calloc(start + count + 1, sizeof(*command));
+	if (!command) {
+		perror("workspace command");
+		return 1;
+	}
+	memcpy(command, prefix, start * sizeof(*prefix));
+	memcpy(command + start, args, count * sizeof(*args));
+	int status = run_stage("Workspace helper", command, STDIN_FILENO, STDOUT_FILENO);
+	free(command);
+	return status;
+}
+
+static int process_workspace(char *host, char *args[], unsigned options, char *output) {
 	FILE *manifest = tmpfile();
 	if (!manifest) {
 		perror("workspace manifest");
@@ -108,9 +124,8 @@ static int process_workspace(char *host, char *args[], bool verbose, char *outpu
 		goto done;
 	}
 
-	/* Keep these flag bits in sync with workspace() in sync.py. */
 	char flags[12];
-	snprintf(flags, sizeof(flags), "%d", (verbose ? 1 : 0) | (profiling() ? 2 : 0) | (reuse ? 4 : 0));
+	snprintf(flags, sizeof(flags), "%u", options);
 
 	/* Pipes and sockets can be unbounded. Keep their streaming SSH path. */
 	struct stat input;
@@ -118,7 +133,7 @@ static int process_workspace(char *host, char *args[], bool verbose, char *outpu
 		S_ISFIFO(input.st_mode) || S_ISSOCK(input.st_mode);
 	if (!streaming) {
 		double start = now_ms();
-		int session = open_workspace(host, fileno(manifest));
+		int session = open_workspace(host, fileno(manifest), options & WORKSPACE_DISCOVER);
 		if (session != -1) {
 			if (session < 0)
 				perror("workspace descriptors");
@@ -141,19 +156,7 @@ static int process_workspace(char *host, char *args[], bool verbose, char *outpu
 	char *prefix[] = {
 		"python3", "-I", "-c", sync_helper, number, host, flags, output ? output : ""
 	};
-	size_t count = 0, start = sizeof(prefix) / sizeof(*prefix);
-	while (args && args[count])
-		count++;
-	char **command = calloc(start + count + 1, sizeof(*command));
-	if (command) {
-		memcpy(command, prefix, sizeof(prefix));
-		if (count)
-			memcpy(command + start, args, count * sizeof(*args));
-		status = run_stage("Workspace helper", command, STDIN_FILENO, STDOUT_FILENO);
-		free(command);
-	} else {
-		perror("workspace command");
-	}
+	status = run_helper(args, prefix, sizeof(prefix) / sizeof(*prefix));
 	close(fd);
 done:
 	fclose(manifest);
@@ -164,7 +167,7 @@ int preview_workspace(const char *directory) {
 	return scan_workspace(directory, NULL);
 }
 
-int run_workspace(char *host, char *args[], bool verbose, char *output, bool reuse) {
+int run_workspace(char *host, char *args[], unsigned flags, char *output) {
 	char path[PATH_MAX];
 	struct stat cwd, home;
 	const char *dir = getenv("HOME");
@@ -183,5 +186,9 @@ int run_workspace(char *host, char *args[], bool verbose, char *output, bool reu
 		return 1;
 	}
 
-	return process_workspace(host, args, verbose, output, reuse);
+	if (!strcmp(host, "localhost")) {
+		char *prefix[] = {"python3", "-I", "-c", sync_helper, "--local"};
+		return run_helper(args, prefix, sizeof(prefix) / sizeof(*prefix));
+	}
+	return process_workspace(host, args, flags, output);
 }

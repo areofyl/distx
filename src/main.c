@@ -17,6 +17,7 @@
 
 static int usage(const char *program) {
 	fprintf(stderr, "Usage: %s run [--verbose] [--profile] [--sync|--no-sync] [--output <path>|--reuse-output <path>] [--host <host>] <command> [args...]\n", program);
+	fprintf(stderr, "       %s build [--verbose] [--profile] [--host <host>] <command> [args...]\n", program);
 	fprintf(stderr, "       %s connect|disconnect <host>\n", program);
 	fprintf(stderr, "       %s exec <host> <command> [args...]\n", program);
 	fprintf(stderr, "       %s ping <host> [-c count]\n", program);
@@ -28,6 +29,7 @@ static int usage(const char *program) {
 int main(int argc, char *argv[]) {
 	if (argc == 2 && strcmp(argv[1], "--help") == 0) {
 		puts("Usage: distx run [--verbose] [--profile] [--sync|--no-sync] [--output <path>|--reuse-output <path>] [--host <host>] <command> [args...]\n"
+			"       distx build [--verbose] [--profile] [--host <host>] <command> [args...]\n"
 			"       distx connect|disconnect <host>\n"
 			"       distx exec <host> <command> [args...]\n"
 			"       distx ping <host> [-c count]\n"
@@ -35,6 +37,9 @@ int main(int argc, char *argv[]) {
 			"       distx worker\n"
 			"\nCommands:\n"
 			"  run        Execute a command\n"
+			"  build      Run any command and report file changes on stderr without downloading outputs\n"
+			"             Compares regular file metadata before and after the command. Requires Python 3.\n"
+			"             Remote builds sync the project first.\n"
 			"  connect    Reuse SSH workers for workspace builds, C, exec and ping\n"
 			"  disconnect Close the session after the current command\n"
 			"  exec       Run a worker command with piped or redirected stdin\n"
@@ -57,7 +62,8 @@ int main(int argc, char *argv[]) {
 			"\nRemote workspaces (Python 3 on both machines):\n"
 			"  make, gmake, ninja, cargo build/check/test/run and go build/test sync automatically.\n"
 			"  Preview with distx sync --dry-run . before using a trusted host.\n"
-			"  cargo build returns binaries under target/ automatically. Use --output for other files.\n"
+			"  distx run with cargo build returns binaries under target/ automatically.\n"
+			"  Use distx run --output for other files. distx build only reports changes.\n"
 			"  For cargo build/check, map SSH hosts to remote executables in ~/.distx/cargo.json\n"
 			"  e.g. {\"builder\":\"/opt/cross/bin/cargo\"}. Explicit Cargo paths take priority.\n"
 			"\nRemote C compilation:\n"
@@ -113,11 +119,12 @@ int main(int argc, char *argv[]) {
 		return worker_session(argv[2], count, NULL, STDIN_FILENO, STDOUT_FILENO);
 	}
 
-	if (argc < 3 || strcmp(argv[1], "run") != 0)
+	bool discover = argc >= 3 && !strcmp(argv[1], "build");
+	if (argc < 3 || (!discover && strcmp(argv[1], "run") != 0))
 		return usage(argv[0]);
 
 	bool verbose = false, reuse = false;
-	enum sync_mode sync = SYNC_AUTO;
+	enum sync_mode sync = discover ? SYNC_DISCOVER : SYNC_AUTO;
 	char *host = NULL;
 	char *output = NULL;
 	int i = 2;
@@ -130,7 +137,7 @@ int main(int argc, char *argv[]) {
 				return usage(argv[0]);
 			sync = !strcmp(argv[i++], "--sync") ? SYNC_ON : SYNC_OFF;
 		} else if (!strcmp(argv[i], "--output") || !strcmp(argv[i], "--reuse-output")) {
-			if (output || i + 1 >= argc || !argv[i + 1][0] || argv[i + 1][0] == '-')
+			if (discover || output || i + 1 >= argc || !argv[i + 1][0] || argv[i + 1][0] == '-')
 				return usage(argv[0]);
 			reuse = !strcmp(argv[i], "--reuse-output");
 			output = argv[i + 1];

@@ -12,6 +12,7 @@ import tempfile
 from time import perf_counter, sleep
 import zlib
 
+from .changes import report, snapshot
 from .transfer import BLOCK, CACHE_SLOTS, PATCH_BUDGET, SIZE, fingerprint, read_exact
 from .transfer import compression_mode, receive_blocks, send_blocks, verified_basis
 
@@ -98,7 +99,7 @@ def request(line, stack):
 		with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), 'rb') as f:
 			return fingerprint(f) == local[2] and stamp(path) == info
 
-	key, files, command, output, cargo, compress, version, local_outputs, profile, reuse, kib = json.loads(line)
+	key, files, command, output, cargo, compress, version, local_outputs, profile, reuse, kib, discover = json.loads(line)
 	timings = dict(snapshot=0, check=0, chunks=0, compression=0) if profile else None
 	if persistent and version != sys.argv[1]:
 		sys.exit('distx: workspace worker changed. Disconnect and reconnect to update it.')
@@ -358,11 +359,17 @@ def request(line, stack):
 				sys.exit('distx: output changed during transfer: ' + name)
 		return 0
 
+	# Snapshot after uploads and while holding the workspace lock. Keep the
+	# report on the diagnostic stream, including partial outputs on failure.
+	if discover:
+		before = snapshot(root)
 	try:
 		status = build()
 	except OSError as e:
 		relay((f'distx: {e}\n').encode(), 'stderr')
 		status = 127 if isinstance(e, FileNotFoundError) else 126
+	if discover:
+		relay(report(before, snapshot(root)), 'stderr')
 	last_result = result if status == 0 else None
 	print(json.dumps(['done', status, cache_update, timings]), flush=True)
 

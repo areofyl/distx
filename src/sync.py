@@ -16,6 +16,7 @@ from time import perf_counter
 import zlib
 
 from .artifacts import ArtifactCache, local_artifacts, output_path, receive_outputs, report_time
+from .changes import local_build
 from .transfer import BLOCK, SIZE, compression_mode, read_exact, send_blocks
 
 def read_manifest(fd):
@@ -73,6 +74,7 @@ def remote_cargo(host):
 def workspace(manifest, host, flags, output, command, receiver, worker=None, client=None, cache=None):
 	verbose = bool(flags & 1)
 	profile = bool(flags & 2)
+	discover = bool(flags & 8)
 	if profile:
 		start = perf_counter()
 	files, times = read_manifest(manifest)
@@ -80,7 +82,7 @@ def workspace(manifest, host, flags, output, command, receiver, worker=None, cli
 		output = str(output_path(output))
 		files.pop(output, None)
 		known, stamps = local_artifacts([output], output, False, cache, verbose)
-	cargo = (not output and Path(command[0]).name == 'cargo' and command[1:2] == ['build']
+	cargo = (not discover and not output and Path(command[0]).name == 'cargo' and command[1:2] == ['build']
 		and not any(arg.startswith('--message-format') for arg in command))
 	key = hashlib.sha256(os.fsencode(socket.gethostname() + '\0' + os.getcwd())).hexdigest()
 	compress = compression_mode('zstd') if os.environ.get('DISTX_COMPRESS') != '0' else None
@@ -124,7 +126,7 @@ def workspace(manifest, host, flags, output, command, receiver, worker=None, cli
 			# Explicit rebuilds always run, including combined short options.
 			if any(arg == '--always-make' or re.match(r'^-[^-]*B', arg) for arg in command[1:]):
 				reuse = False
-		header = [key, update, command, output, cargo, compress, version, inline, profile, reuse, kib]
+		header = [key, update, command, output, cargo, compress, version, inline, profile, reuse, kib, discover]
 		proc.stdin.write(json.dumps(header).encode() + b'\n')
 		if worker is not None:
 			proc.stdin.write(digest)
@@ -261,6 +263,8 @@ def serve(host, receiver):
 
 def main(receiver):
 	try:
+		if sys.argv[1] == '--local':
+			sys.exit(local_build(sys.argv[2:]))
 		if sys.argv[1] == '--serve':
 			sys.exit(serve(sys.argv[2], receiver))
 		host, flags, output, *command = sys.argv[2:]

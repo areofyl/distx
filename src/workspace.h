@@ -1,10 +1,16 @@
 #ifndef DISTX_WORKSPACE_H
 #define DISTX_WORKSPACE_H
 
-#include <stdbool.h>
+/* Keep these bits in sync with workspace() in sync.py. */
+enum workspace_flags {
+	WORKSPACE_VERBOSE = 1,
+	WORKSPACE_PROFILE = 2,
+	WORKSPACE_REUSE = 4,
+	WORKSPACE_DISCOVER = 8
+};
 
 _Noreturn void exec_workspace_worker(char *host);
-int run_workspace(char *host, char *args[], bool verbose, char *output, bool reuse);
+int run_workspace(char *host, char *args[], unsigned flags, char *output);
 int preview_workspace(const char *directory);
 
 #endif

@@ -174,6 +174,49 @@ remote --no-sync make > "$tmp/result"
 test "$(cat "$tmp/result")" = plain
 if grep -q 'Sync:' "$tmp/log"; then exit 1; fi
 
+# Discovery runs arbitrary commands and reports only changes made after sync.
+(
+	mkdir "$tmp/discovery"
+	cd "$tmp/discovery"
+	discover() {
+		"$distx" build --host test-host "$@" >"$tmp/result" 2>"$tmp/log" </dev/null
+	}
+	printf input > source
+	cat > custom-tool <<'EOF'
+#!/bin/sh
+set -eu
+cat source
+mkdir -p build/nested target
+printf '%s' "$1" > "build/nested/out file"
+touch target/empty
+ln -s .. build/loop
+mkfifo build/pipe
+EOF
+	chmod +x custom-tool
+	discover ./custom-tool 'first value'
+	test "$(cat "$tmp/result")" = input
+	test ! -e build && test ! -e target
+	printf '%s\n' '[distx] Created build/nested/out file' '[distx] Created target/empty' > "$tmp/expected"
+	diff -u "$tmp/expected" "$tmp/log"
+	printf changed > source
+	discover cat source
+	test "$(cat "$tmp/result")" = changed
+	grep -qxF '[distx] No file changes' "$tmp/log"
+	status=0
+	discover sh -c 'printf second > "build/nested/out file"; rm target/empty; exit 37' || status=$?
+	test "$status" = 37
+	printf '%s\n' '[distx] Modified build/nested/out file' '[distx] Removed target/empty' > "$tmp/expected"
+	diff -u "$tmp/expected" "$tmp/log"
+	discover touch "$(printf 'line\nbreak')"
+	grep -qxF '[distx] Created "line\nbreak"' "$tmp/log"
+	if discover --output result true; then exit 1; fi
+	if discover --reuse-output result true; then exit 1; fi
+	if discover --no-sync true; then exit 1; fi
+	"$distx" build --host localhost cp source local 2>"$tmp/log"
+	grep -qxF '[distx] Created local' "$tmp/log"
+	cmp source local
+)
+
 # Keep command stdout separate from binary files. Preserve the previous output on failure.
 "$distx" run --host test-host --output 'build/my file' sh -c \
 	'mkdir -p build && cat > "build/my file" && printf "done" && cat "build/my file"' \
@@ -413,8 +456,11 @@ set -eu
 case "$1" in
 	check) printf '%s\n' "$2" ;;
 	build)
-		test "$2" = --message-format=json-render-diagnostics
-		test "$3" = --release
+		if [ "$#" -eq 3 ]; then
+			test "$2" = --message-format=json-render-diagnostics
+			shift
+		fi
+		test "$2" = --release
 		mkdir -p target/arm64/release
 		printf cross > target/arm64/release/example
 		printf '{"reason":"compiler-artifact","target":{"kind":["bin"]},"executable":"%s/target/arm64/release/example"}\n' "$PWD"
@@ -426,6 +472,11 @@ chmod +x "$tmp/bin/cargo" "$tmp/bin/cross cargo"
 printf '{"other":"missing"}\n' > "$config"
 test "$(remote cargo check)" = native
 printf '{"test-host":"%s/bin/cross cargo"}\n' "$tmp" > "$config"
+# Discovery leaves even Cargo's reported binaries on the worker.
+"$distx" build --host test-host cargo build --release </dev/null >"$tmp/result" 2>"$tmp/log"
+grep -q 'compiler-artifact' "$tmp/result"
+grep -qxF '[distx] Created target/arm64/release/example' "$tmp/log"
+test ! -e target/arm64/release/example
 remote cargo build --release
 test "$(cat target/arm64/release/example)" = cross
 test "$(remote cargo check 'two words')" = 'two words'
