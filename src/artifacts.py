@@ -108,11 +108,10 @@ class InstalledOutputs:
 			fcntl.flock(lock, fcntl.LOCK_EX)
 			yield
 
-	def remember(self, names):
+	def remember(self, versions):
 		# Another build may have published disjoint outputs while we waited.
 		records = load_outputs(self.path)
-		for name in names:
-			records[name] = artifact_stamp(os.lstat(name))
+		records.update(versions)
 		save_outputs(self.path, records)
 
 def check_destination(name, expected):
@@ -192,6 +191,60 @@ def local_artifacts(candidates, output, cache, verbose, installed=None):
 
 def report_time(label, seconds):
 	print(f'[distx] {label}: {seconds * 1000:.2f} ms', file=sys.stderr)
+
+def check_client(client):
+	if client is not None and select([client], [], [], 0)[0]:
+		sys.exit('distx: workspace client disconnected')
+
+def publish(pending, stamps, installed, client):
+	"""Roll back completed installs if a later file or ownership update fails."""
+	backups = {}
+	written = {}
+	try:
+		for name, tmp in pending.items():
+			check_client(client)
+			check_destination(name, stamps.get(name))
+			if name in stamps:
+				# An explicit single output needs only one atomic rename.
+				if installed is not None:
+					backup = tmp + '.old'
+					os.link(name, backup, follow_symlinks=False)
+					backups[name] = backup
+				os.replace(tmp, name)
+			else:
+				try:
+					os.link(tmp, name)
+				except FileExistsError:
+					sys.exit('distx: local output changed during build: ' + name)
+				written[name] = artifact_stamp(os.lstat(name))
+				os.unlink(tmp)
+			written[name] = artifact_stamp(os.lstat(name))
+		if installed is not None and pending:
+			check_client(client)
+			installed.remember(written)
+	except BaseException:
+		restored = []
+		for name in reversed(list(written)):
+			# Never undo an unrelated local edit made during publication.
+			if not Path(name).exists() or artifact_stamp(os.lstat(name)) != written[name]:
+				if name in backups:
+					print('distx: previous output retained at ' + backups.pop(name), file=sys.stderr)
+				continue
+			if name in backups:
+				os.replace(backups.pop(name), name)
+				restored.append(name)
+			else:
+				os.unlink(name)
+		# Linking and unlinking a backup changes ctime even if rename failed.
+		for name, backup in backups.items():
+			if os.path.samestat(os.lstat(backup), os.lstat(name)):
+				restored.append(name)
+			os.unlink(backup)
+		if restored:
+			installed.remember({name: artifact_stamp(os.lstat(name)) for name in restored})
+		raise
+	for backup in backups.values():
+		os.unlink(backup)
 
 def receive_outputs(proc, output, verbose, stamps, client, cache, profile, codec, installed=None, persistent=False):
 	# Stage beside the destination. A failed command or SSH connection must
@@ -286,8 +339,7 @@ def receive_outputs(proc, output, verbose, stamps, client, cache, profile, codec
 			return status
 		with installed.lock() if installed is not None and pending else nullcontext():
 			# The forked helper may outlive a cancelled CLI. Discard its staged files.
-			if client is not None and select([client], [], [], 0)[0]:
-				sys.exit('distx: workspace client disconnected')
+			check_client(client)
 			if output and not pending and output not in unchanged:
 				sys.exit('distx: missing build output')
 			# A different command may have produced the same output before. It
@@ -303,27 +355,14 @@ def receive_outputs(proc, output, verbose, stamps, client, cache, profile, codec
 					print(f'[distx] Unchanged {name} (download skipped)', file=sys.stderr)
 			for name in pending:
 				check_destination(name, stamps.get(name))
-			for name, tmp in pending.items():
-				if name in stamps:
-					if len(pending) > 1:
-						check_destination(name, stamps[name])
-					os.replace(tmp, name)
-				else:
-					# An exclusive link also protects a file created after the check.
-					try:
-						os.link(tmp, name)
-					except FileExistsError:
-						sys.exit('distx: local output changed during build: ' + name)
+			publish(pending, stamps, installed, client)
+			for name in pending:
 				if verbose:
 					received, size, reused, patched = stats[name]
 					if patched:
 						print(f'[distx] Patched {patched} bytes of {name}', file=sys.stderr)
 					print(f'[distx] Retrieved {name} ({received} bytes transferred for {size} bytes, '
 						f'{reused} reused locally)', file=sys.stderr)
-				if name not in stamps:
-					os.unlink(tmp)
-			if installed is not None and pending:
-				installed.remember(pending)
 	finally:
 		for tmp in pending.values():
 			try:
