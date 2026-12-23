@@ -23,7 +23,7 @@ static int usage(const char *program) {
 	fprintf(stderr, "       %s exec <host> <command> [args...]\n", program);
 	fprintf(stderr, "       %s ping <host> [-c count]\n", program);
 	fprintf(stderr, "       %s sync --dry-run [filters] <directory>\n", program);
-	fprintf(stderr, "       %s workspace list|remove|prune <host> [options]\n", program);
+	fprintf(stderr, "       %s workspace list|remove|prune|limit <host> [options]\n", program);
 	fprintf(stderr, "       %s worker\n", program);
 	return 1;
 }
@@ -39,6 +39,7 @@ int main(int argc, char *argv[]) {
 			"       distx workspace list <host>\n"
 			"       distx workspace remove <host> <id> [--apply]\n"
 			"       distx workspace prune <host> --max-mib <size> [--apply]\n"
+			"       distx workspace limit <host> <MiB|off> [--apply]\n"
 			"       distx worker\n"
 			"\nCommands:\n"
 			"  run        Schedule one command. Workspace files stay remote unless --output is used.\n"
@@ -55,6 +56,7 @@ int main(int argc, char *argv[]) {
 			"  sync       Preview SHA-256 hashes and input paths locally\n"
 #endif
 			"  workspace  Inspect caches or preview removal of idle trees, oldest first. --apply deletes.\n"
+			"             limit sets an ongoing soft budget for this worker account (default off).\n"
 			"  worker     Serve PING, EXEC, EXECV, EXECI and QUIT on stdin\n"
 			"\nOptions:\n"
 			"  --host <host>  Run via SSH or use localhost to run locally\n"

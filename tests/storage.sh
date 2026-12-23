@@ -52,3 +52,21 @@ test ! -e "$base/$id"
 test -e "$WORKER/keep"
 test -e "$tmp/first project/input"
 test -L "$base/$(printf '%064d' 1)"
+
+# A persistent limit is opt-in and can only evict idle trees. Leave a
+# workspace larger than the budget alone until another project builds.
+"$distx" workspace limit test-host 1 > "$tmp/preview"
+test ! -e "$base/limit.json"
+"$distx" workspace limit test-host 1 --apply > "$tmp/result"
+grep -q 'enabled at 1 MiB' "$tmp/result"
+cd "$tmp/first project"
+"$distx" run --sync --host test-host sh -c 'dd if=/dev/zero of=big bs=65536 count=20 2>/dev/null' \
+	</dev/null 2> "$tmp/log"
+grep -q 'exceed the cache budget' "$tmp/log"
+test -e "$base/$id/tree/big"
+cd "$tmp/second"
+"$distx" run --sync --host test-host true </dev/null
+test ! -e "$base/$id"
+"$distx" workspace limit test-host off --apply > "$tmp/result"
+test ! -e "$base/limit.json"
+grep -q 'cleanup off' "$tmp/result"

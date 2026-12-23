@@ -361,6 +361,7 @@ def request(line, stack):
 					relay(b'[distx] No build products detected. Use --output to select a file.\n', 'stderr')
 	if not status:
 		send_outputs()
+	storage.enforce(project, relay)
 	last_result = result if status == 0 else None
 	print(json.dumps(['done', status, cache_update, timings]), flush=True)
 

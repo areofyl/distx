@@ -85,8 +85,39 @@ def candidates(root):
 		except FileNotFoundError:
 			continue
 
-def manage(action, value, apply):
+def budget(root):
+	try:
+		value = json.loads((root / 'limit.json').read_bytes())
+	except FileNotFoundError:
+		return None
+	if type(value) is not int or value <= 0:
+		raise ValueError('invalid workspace budget')
+	return value
+
+def enforce(project, relay):
+	# A budget is a soft ceiling. Never sacrifice the current build, an
+	# active workspace or a command's exit status to meet it.
+	try:
+		limit = budget(project.parent)
+		if limit is None:
+			return
+		_, total, _ = manage('prune', limit, True, keep=project.name)
+		if total > limit * 1024**2:
+			relay(b'[distx] Active workspaces exceed the cache budget.\n', 'stderr')
+	except (OSError, ValueError, SystemExit) as error:
+		relay(f'[distx] Cache cleanup skipped: {error}\n'.encode(), 'stderr')
+
+def manage(action, value, apply, keep=None):
 	root = workspaces()
+	if action == 'limit':
+		if value is not None and (type(value) is not int or value <= 0):
+			sys.exit('distx: expected a positive MiB limit or off')
+		if apply:
+			if value is None:
+				(root / 'limit.json').unlink(missing_ok=True)
+			else:
+				save_outputs(root / 'limit.json', value)
+		action = 'list' if value is None else 'prune'
 	if action == 'remove':
 		check_key(value)
 	elif action == 'prune':
@@ -109,6 +140,8 @@ def manage(action, value, apply):
 		sys.exit('distx: workspace not found')
 	for row in rows:
 		key, size, used, _ = row
+		if key == keep:
+			continue
 		project = root / key
 		try:
 			with workspace_lock(project) as idle:
@@ -127,7 +160,7 @@ def manage(action, value, apply):
 				total -= size
 		except FileNotFoundError:
 			row[3] = 'changed'
-	return rows, total
+	return rows, total, budget(root)
 
 def command(args, invoke):
 	apply = args[-1:] == ['--apply']
@@ -144,19 +177,27 @@ def command(args, invoke):
 		check_key(value)
 	elif action == 'prune' and len(options) == 2 and options[0] == '--max-mib' and options[1].isdecimal():
 		value = int(options[1])
+	elif action == 'limit' and len(options) == 1:
+		if options[0] != 'off':
+			if not options[0].isdecimal() or int(options[0]) <= 0:
+				sys.exit('distx: expected a positive MiB limit or off')
+			value = int(options[0])
 	elif action != 'list' or options or apply:
 		sys.exit('distx: invalid workspace arguments. See distx --help')
 	request = [action, value, apply]
-	rows, total = manage(*request) if host == 'localhost' else invoke(host, request)
+	rows, total, limit = manage(*request) if host == 'localhost' else invoke(host, request)
 	print('ID\tBYTES\tLAST USE\tACTION\tLOCAL PROJECT')
 	for key, size, used, state in rows:
 		check_key(key)
 		origin = load_outputs(Path.home() / '.distx' / 'origins' / key)
 		date = strftime('%Y-%m-%d %H:%M', localtime(used / 1e9))
 		print(key, size, date, state, json.dumps(origin) if origin else '(unknown)', sep='\t')
-	if action != 'list' and not apply:
+	if action == 'limit' and not apply:
+		print('Preview only. Append --apply to change the ongoing budget and apply cleanup.')
+	elif action != 'list' and not apply:
 		print('Preview only. Append --apply to remove the selected workspaces.')
 	if action != 'remove':
 		print(f'{total} bytes remaining')
+		print('Automatic cleanup off' if limit is None else f'Automatic cleanup enabled at {limit} MiB')
 	return int((action == 'remove' and rows[0][3] in ('busy', 'changed')) or
 		(action == 'prune' and total > value * 1024**2))
