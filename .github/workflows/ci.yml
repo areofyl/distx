@@ -51,6 +51,7 @@ jobs:
           stage=$(mktemp -d)
           make install install-chunks DESTDIR="$stage" PREFIX=/usr CHUNK_DIR=/usr/lib/distx
           "$stage/usr/bin/distx" --version
+          sh tests/installed.sh "$stage/usr/bin"
           cmp build/chunks.so "$stage/usr/lib/distx/chunks.so"
           make uninstall uninstall-chunks DESTDIR="$stage" PREFIX=/usr CHUNK_DIR=/usr/lib/distx
           test ! -e "$stage/usr/bin/distx"

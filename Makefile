@@ -132,7 +132,8 @@ test-no-adapters:
 	@set -eu; tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
 		mkdir "$$tmp/src"; cp Makefile "$$tmp"; \
 		cp src/*.c src/*.h src/*.py "$$tmp/src"; cp -R tests "$$tmp"; \
-		cd "$$tmp"; $(MAKE) ADAPTERS=0 BLAKE3_CFLAGS= BLAKE3_LIBS= distx; \
+		cd "$$tmp"; $(MAKE) ADAPTERS=0 BLAKE3_CFLAGS= BLAKE3_LIBS= DESTDIR="$$tmp/stage" PREFIX=/usr install; \
+		sh tests/installed.sh "$$tmp/stage/usr/bin"; \
 		sh tests/generic.sh 0
 
 test: $(TEST_OBJECTS) test-sync test-worker
