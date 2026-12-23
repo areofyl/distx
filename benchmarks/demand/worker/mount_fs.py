@@ -4,6 +4,7 @@ import hashlib
 import os
 from pathlib import Path
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -72,3 +73,22 @@ def check_file(root, name, metadata_only):
 			raise RuntimeError('mounted reads differ')
 		result['sha256'] = hashlib.sha256(first).hexdigest()
 	return result
+
+def build(root, command, result):
+	# Only the source is mounted. All generated files belong to the scratch build.
+	from files import parent
+	with tempfile.TemporaryDirectory() as out:
+		env = dict(os.environ, DISTX_SOURCE=str(root))
+		start = monotonic()
+		subprocess.run(command, cwd=out, env=env, stdin=subprocess.DEVNULL,
+			stdout=sys.stderr, check=True)
+		elapsed = monotonic() - start
+		with parent(out, result) as (fd, leaf):
+			flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+			with os.fdopen(os.open(leaf, flags, dir_fd=fd), 'rb') as stream:
+				if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+					raise ValueError('expected a regular output')
+				digest = hashlib.sha256()
+				while block := stream.read(65536):
+					digest.update(block)
+				return dict(sha256=digest.hexdigest(), size=stream.tell(), build_s=round(elapsed, 4))

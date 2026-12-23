@@ -70,7 +70,7 @@ def probe(source, name, metadata_only):
 	return result
 
 def main():
-	entries, path, metadata_only, mount = json.loads(receive(sys.stdin.buffer))
+	entries, path, metadata_only, mount, command = json.loads(receive(sys.stdin.buffer))
 	with tempfile.TemporaryDirectory(dir='.') as work, tempfile.TemporaryFile(dir=work) as cache:
 		lib = library(work)
 		start = monotonic()
@@ -78,9 +78,9 @@ def main():
 		ready = monotonic()
 		try:
 			if mount:
-				from mount_fs import mounted, check_file
+				from mount_fs import mounted, check_file, build
 				with mounted(source) as root:
-					result = check_file(root, path, metadata_only)
+					result = build(root, command, path) if command else check_file(root, path, metadata_only)
 			else:
 				result = probe(source, path, metadata_only)
 		finally:
