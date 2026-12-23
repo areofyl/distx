@@ -79,6 +79,7 @@ def workspace(manifest, host, flags, output, command, receiver, worker=None, cli
 	verbose = bool(flags & 1)
 	profile = bool(flags & 2)
 	discover = bool(flags & 8)
+	generic = bool(flags & 32)
 	if profile:
 		start = perf_counter()
 	files, times, inputs = read_manifest(manifest)
@@ -118,7 +119,7 @@ def workspace(manifest, host, flags, output, command, receiver, worker=None, cli
 			update = cache.manifest_update(snapshot, files, payload)
 		parser = None
 		reuse = bool(flags & 4) and inline is not None
-		if not flags & 32:
+		if not generic:
 			try:
 				parser = adapters.prepare(command, host, automatic, verbose)
 			except (OSError, ValueError) as error:
@@ -127,7 +128,7 @@ def workspace(manifest, host, flags, output, command, receiver, worker=None, cli
 			if reuse and adapters.force_build(command):
 				reuse = False
 		header = [key, update, command, output, parser, compress, version, inline, profile, reuse, kib,
-			discover, automatic and not parser]
+			discover, automatic and not parser, generic]
 		proc.stdin.write(json.dumps(header).encode() + b'\n')
 		if worker is not None:
 			proc.stdin.write(digest)

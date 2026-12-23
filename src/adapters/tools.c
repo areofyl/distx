@@ -24,7 +24,18 @@ static struct command_plan plan_command(char *args[], int count) {
 	return plan;
 }
 
+static bool generated(const char *name, bool directory) {
+	if (directory)
+		return !strcmp(name, "build") || !strcmp(name, "target") || !strcmp(name, "__pycache__");
+
+	const char *ext = strrchr(name, '.');
+	return ext && (!strcmp(ext, ".o") || !strcmp(ext, ".a") || !strcmp(ext, ".so") ||
+		!strcmp(ext, ".bc") || !strcmp(ext, ".pyc") || !strcmp(ext, ".class") ||
+		!strcmp(ext, ".rlib"));
+}
+
 const struct tool_hooks tools = {
+	.generated = generated,
 	.plan = plan_command,
 	.help = "\nOptional build tool adapters:\n"
 		"  make, gmake, ninja, cargo build/check/test/run and go build/test sync automatically.\n"

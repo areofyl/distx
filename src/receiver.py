@@ -95,7 +95,8 @@ def request(line, stack):
 			return fingerprint(f) == local[2] and stamp(path) == info
 
 	(key, files, command, output, parser, compress, version, local_outputs,
-		profile, reuse, kib, discover, automatic) = json.loads(line)
+		profile, reuse, kib, discover, automatic, generic) = json.loads(line)
+	tools = None if generic else adapters
 	timings = dict(snapshot=0, check=0, chunks=0, compression=0) if profile else None
 	if persistent and version != sys.argv[1]:
 		sys.exit('distx: workspace worker changed. Disconnect and reconnect to update it.')
@@ -163,12 +164,16 @@ def request(line, stack):
 		timings['validation'] = perf_counter() - start
 	# Known output names let the client advertise delta bases up front.
 	candidates = [output] if output else []
-	parse = adapters.PARSERS[parser] if parser else None
+	if parser and (not tools or parser not in tools.PARSERS):
+		sys.exit('distx: unsupported output parser')
+	parse = tools.PARSERS[parser] if parser else None
 	if parse:
 		hints = project / (parser + '-outputs.json')
 		candidates = load_outputs(hints) or []
 	if automatic or discover:
-		command_key = hashlib.sha256(json.dumps(command).encode()).hexdigest()
+		# A cached adapter hint must not select products for a generic request.
+		identity = [None, command] if generic else command
+		command_key = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
 		history = project / 'products' / command_key
 		selected = load_outputs(history)
 		if automatic:
@@ -352,7 +357,7 @@ def request(line, stack):
 		if discover or status:
 			relay(report(before, after), 'stderr')
 		if not status:
-			products = select_products(root, before, after, files, selected)
+			products = select_products(root, before, after, files, selected, tools)
 			if products != selected:
 				save_outputs(history, products)
 			if automatic:

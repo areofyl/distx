@@ -3,6 +3,7 @@
 #endif
 
 #include "scan.h"
+#include "hooks.h"
 
 #include "../build/hash.h"
 #if DISTX_BLAKE3
@@ -94,22 +95,6 @@ static bool tracked(const struct index_paths *index, const char *name, bool dire
 		!strcmp(index->names[low], name));
 }
 
-static bool build_directory(const char *name) {
-	return !strcmp(name, "build") || !strcmp(name, "target") ||
-		!strcmp(name, ".distx-test") || !strcmp(name, "__pycache__");
-}
-
-static bool generated_file(const char *name) {
-	if (!strncmp(name, ".distx-slots-", sizeof(".distx-slots-") - 1) ||
-		!strncmp(name, ".distx-rotation-", sizeof(".distx-rotation-") - 1))
-		return true;
-
-	const char *ext = strrchr(name, '.');
-	return ext && (!strcmp(ext, ".o") || !strcmp(ext, ".a") || !strcmp(ext, ".so") ||
-		!strcmp(ext, ".bc") || !strcmp(ext, ".pyc") || !strcmp(ext, ".class") ||
-		!strcmp(ext, ".rlib"));
-}
-
 /* JSON framing is local to the helper. Preserve arbitrary filename bytes
  * for its filesystem decoder, escaping only JSON syntax and controls. */
 static void write_name(FILE *stream, const char *name) {
@@ -160,7 +145,7 @@ static int hash_file(const char *path, const char *relative, FILE *manifest, boo
 	size_t initial = executable ? 4 : (DISTX_BLAKE3 ? sizeof(buffer) : 0);
 	size_t n = fread(buffer, 1, initial, file);
 	/* Keep executable scripts, but skip compiled ELF programs without a suffix. */
-	if (!input && executable && n == 4 && !memcmp(buffer, "\177ELF", 4)) {
+	if (!index->files->generic && !input && executable && n == 4 && !memcmp(buffer, "\177ELF", 4)) {
 		skipped(index->files, relative, "untracked executable, use --include to select it");
 		fclose(file);
 		return 0;
@@ -227,7 +212,10 @@ static int scan_directory(char path[PATH_MAX], size_t prefix, FILE *paths,
 	for (int i = 0; i < count; i++) {
 		const char *name = entries[i]->d_name;
 		if (!strcmp(name, ".") || !strcmp(name, "..") || !strcmp(name, ".git") ||
-			!strcmp(name, ".distx") || !strcmp(name, ".ssh") || !strcmp(name, ".gnupg") ||
+			!strcmp(name, ".distx-test") || !strcmp(name, ".distx") ||
+			!strncmp(name, ".distx-slots-", sizeof(".distx-slots-") - 1) ||
+			!strncmp(name, ".distx-rotation-", sizeof(".distx-rotation-") - 1) ||
+			!strcmp(name, ".ssh") || !strcmp(name, ".gnupg") ||
 			!strcmp(name, ".aws") || !strcmp(name, ".netrc") || !strcmp(name, ".env") ||
 			!strncmp(name, ".env.", 5))
 			continue;
@@ -257,7 +245,7 @@ static int scan_directory(char path[PATH_MAX], size_t prefix, FILE *paths,
 			skipped(files, path + prefix, "symlink or special file");
 			continue;
 		}
-		bool skip = generated || (directory ? build_directory(name) : generated_file(name));
+		bool skip = generated || (!files->generic && tools.generated && tools.generated(name, directory));
 		if ((files->tracked_only || (skip && !files->limited)) &&
 				!tracked(index, path + prefix, directory)) {
 			skipped(files, path + prefix, files->tracked_only ? "untracked" :

@@ -90,8 +90,7 @@ class InstalledOutputs:
 				continue
 			if list(current) == expected:
 				self.stamps[name] = current
-			# Don't upload a local edit as a build input and let Make
-			# mistake it for an up-to-date output. Leave it unverified.
+			# A local edit must not become a build input or a verified output.
 			if automatic or name in self.stamps:
 				inputs.pop(name, None)
 		self.inputs = inputs

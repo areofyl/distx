@@ -13,7 +13,7 @@ struct path_rule {
 struct selection {
 	struct path_rule *rules;
 	size_t count;
-	bool tracked_only, limited, verbose;
+	bool tracked_only, limited, verbose, generic;
 };
 
 int select_path(struct selection *files, const char *name, bool exclude);

@@ -16,7 +16,8 @@ def load(name, source):
 """
 
 def load_source(name):
-	source = Path(__file__).with_name(name + '.py').read_text(encoding='utf-8')
+	path = 'adapters/__init__.py' if name == 'adapters' else name + '.py'
+	source = (Path(__file__).parent / path).read_text(encoding='utf-8')
 	return f'load({name!r}, {source!r})'
 
 def main():

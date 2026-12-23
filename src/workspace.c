@@ -106,8 +106,8 @@ static int process_workspace(char *host, char *args[], unsigned options, char *o
 		S_ISFIFO(input.st_mode) || S_ISSOCK(input.st_mode);
 	if (!streaming) {
 		double start = now_ms();
-		/* Require a helper that computes its own manifest digest. */
-		int session = open_workspace(host, fileno(manifest), 'H');
+		/* Require a helper that understands generic file selection. */
+		int session = open_workspace(host, fileno(manifest), 'T');
 		if (session != -1) {
 			if (session < 0)
 				perror("workspace descriptors");

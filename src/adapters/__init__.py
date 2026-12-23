@@ -58,3 +58,25 @@ def cargo_line(line, root, artifacts, relay):
 
 # Only built-in parsers can be requested over the wire.
 PARSERS = {'cargo': cargo_line}
+
+# Treat these as hints only. A caller can request any safe path explicitly.
+INTERMEDIATE = {'cache', 'tmp', 'temp', 'obj', 'objects', 'deps', 'incremental',
+	'cmakefiles', 'node_modules', '__pycache__'}
+OUTPUT_DIRS = {'bin', 'dist', 'out', 'output', 'release', 'build', 'target', 'lib'}
+SKIP_SUFFIXES = ('.o', '.obj', '.lo', '.bc', '.rlib', '.rmeta', '.d', '.dep', '.tmp',
+	'.log', '.lock', '.pyc', '.class', '.pdb', '.map', '.dwo', '.part')
+LIBRARIES = ('.so', '.a', '.lib', '.dll', '.dylib')
+PACKAGES = ('.zip', '.pyz', '.jar', '.war', '.whl', '.apk', '.tar', '.tar.gz', '.tgz',
+	'.tar.xz', '.tar.bz2', '.tar.zst', '.deb', '.rpm', '.appimage')
+
+def intermediate(path):
+	dirs = {part.lower() for part in path.parts[:-1]}
+	return (dirs & INTERMEDIATE or path.name.lower().endswith(SKIP_SUFFIXES))
+
+def product_hint(path):
+	leaf = path.name.lower()
+	if leaf.endswith(LIBRARIES + PACKAGES) or ('.so.' in leaf and
+			all(part.isdigit() for part in leaf.rsplit('.so.', 1)[1].split('.'))):
+		return True
+	return (leaf.endswith(('.bin', '.exe')) or not path.suffix) and any(
+		part.lower() in OUTPUT_DIRS for part in path.parts[:-1])

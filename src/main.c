@@ -23,7 +23,7 @@ static int usage(const char *program) {
 	fprintf(stderr, "       %s connect|disconnect <host>\n", program);
 	fprintf(stderr, "       %s exec <host> <command> [args...]\n", program);
 	fprintf(stderr, "       %s ping <host> [-c count]\n", program);
-	fprintf(stderr, "       %s sync --dry-run [--verbose] [filters] <directory>\n", program);
+	fprintf(stderr, "       %s sync --dry-run [--generic] [--verbose] [filters] <directory>\n", program);
 	fprintf(stderr, "       %s workspace list|remove|prune|limit <host> [options]\n", program);
 	fprintf(stderr, "       %s worker\n", program);
 	return 1;
@@ -36,7 +36,7 @@ int main(int argc, char *argv[]) {
 			"       distx connect|disconnect <host>\n"
 			"       distx exec <host> <command> [args...]\n"
 			"       distx ping <host> [-c count]\n"
-			"       distx sync --dry-run [--verbose] [filters] <directory>\n"
+			"       distx sync --dry-run [--generic] [--verbose] [filters] <directory>\n"
 			"       distx workspace list <host>\n"
 			"       distx workspace remove <host> <id> [--apply]\n"
 			"       distx workspace prune <host> --max-mib <size> [--apply]\n"
@@ -63,7 +63,8 @@ int main(int argc, char *argv[]) {
 			"  --host <host>  Run via SSH or use localhost to run locally\n"
 			"  --sync         Sync the current directory before any remote command\n"
 			"  --no-sync      Run directly without workspace sync or adapters\n"
-			"  --generic      Bypass tool detection, argument changes and host mappings. Use --sync with run.\n"
+			"  --generic      Bypass tool adapters and filename guesses. May include more files.\n"
+			"                 Preview with sync --dry-run --generic . before sending a workspace.\n"
 			"  --tracked      Only send files in the Git index, using their working copies\n"
 			"  --include PATH Only send named files or trees, including generated inputs (repeatable)\n"
 			"  --exclude PATH Omit a file or tree, even if tracked or included (repeatable)\n"
@@ -155,11 +156,12 @@ int main(int argc, char *argv[]) {
 			flags |= WORKSPACE_VERBOSE;
 			files.verbose = true;
 			i++;
-		} else if (preview) {
-			break;
 		} else if (!strcmp(argv[i], "--generic")) {
 			flags |= WORKSPACE_GENERIC;
+			files.generic = true;
 			i++;
+		} else if (preview) {
+			break;
 		} else if (!strcmp(argv[i], "--sync") || !strcmp(argv[i], "--no-sync")) {
 			if (sync != SYNC_AUTO)
 				return usage(argv[0]);
