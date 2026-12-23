@@ -1,6 +1,7 @@
 """Read-only FUSE backend for the demand experiment. One serving thread."""
 import ctypes as c
 import errno
+import mmap
 import os
 import shlex
 import stat
@@ -38,6 +39,7 @@ class Source:
 		self.fetch = fetch
 		self.cache = cache
 		self.offsets = {}
+		self.hits = None
 		self.files = {}
 		self.dirs = {b'/': set()}
 		self.error = None
@@ -93,6 +95,29 @@ class Source:
 				break
 		return 0
 
+	def store(self, path, payload, prediction=None):
+		mode, size, _ = self.files[path]
+		if len(payload) != size + 1 or payload[0] != bool(mode & 0o111):
+			raise ValueError('file no longer matches source metadata')
+		start = self.cache.seek(0, os.SEEK_END)
+		self.cache.write(memoryview(payload)[1:])
+		self.offsets[path] = (start, prediction)
+
+	def preload(self, names, receive):
+		if not names:
+			return
+		# The mount serves reads in a child process. Share one hit byte per
+		# prediction so the parent can discard unused hints after unmounting.
+		self.hits = mmap.mmap(-1, len(names))
+		for index, name in enumerate(names):
+			self.store(b'/' + os.fsencode(name), receive(), index)
+		self.cache.flush()
+
+	def unused(self):
+		if self.hits is None:
+			return []
+		return [i for i in range(len(self.hits)) if not self.hits[i]]
+
 	def read(self, path, dest, count, offset):
 		if path not in self.files:
 			return -errno.EISDIR if path in self.dirs else -errno.ENOENT
@@ -100,13 +125,11 @@ class Source:
 		if not count or offset >= size:
 			return 0
 		if path not in self.offsets:
-			payload = self.fetch(os.fsdecode(path[1:]))
-			if len(payload) != size + 1 or payload[0] != bool(mode & 0o111):
-				raise ValueError('file no longer matches source metadata')
-			start = self.cache.seek(0, os.SEEK_END)
-			self.cache.write(memoryview(payload)[1:])
-			self.offsets[path] = start
-		self.cache.seek(self.offsets[path] + offset)
+			self.store(path, self.fetch(os.fsdecode(path[1:])))
+		start, prediction = self.offsets[path]
+		if prediction is not None:
+			self.hits[prediction] = 1
+		self.cache.seek(start + offset)
 		data = self.cache.read(min(count, size - offset))
 		c.memmove(dest, data, len(data))
 		return len(data)

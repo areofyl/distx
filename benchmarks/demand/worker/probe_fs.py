@@ -49,7 +49,7 @@ def probe(source, name, metadata_only):
 	check(lib.probe_open(path, os.O_RDONLY))
 	if lib.probe_open(path, os.O_WRONLY) != -errno.EROFS:
 		raise ValueError('writable input')
-	if source.offsets:
+	if metadata_only and source.offsets:
 		raise ValueError('metadata operation fetched content')
 	result = dict(size=size.value, executable=bool(mode & 0o111), mtime_ns=mtime.value,
 		siblings=len(names) - 2)
@@ -71,12 +71,14 @@ def probe(source, name, metadata_only):
 	return result
 
 def main():
-	entries, path, metadata_only, mount, command = json.loads(receive(sys.stdin.buffer))
+	entries, path, metadata_only, mount, command, predictions = json.loads(receive(sys.stdin.buffer))
 	with tempfile.TemporaryDirectory(dir='.') as work, tempfile.TemporaryFile(dir=work) as cache:
 		lib = library(work)
 		start = monotonic()
 		source = Source(lib, entries, fetch, cache)
 		ready = monotonic()
+		source.preload(predictions, lambda: receive(sys.stdin.buffer))
+		loaded = monotonic()
 		try:
 			if mount:
 				from mount_fs import mounted, check_file, build
@@ -87,7 +89,8 @@ def main():
 		finally:
 			if source.error:
 				raise source.error
-		result.update(index_s=round(ready-start, 4), probe_s=round(monotonic()-ready, 4))
+		result.update(index_s=round(ready-start, 4), preload_s=round(loaded-ready, 4),
+			probe_s=round(monotonic()-loaded, 4), unused=source.unused())
 		print(json.dumps(['done', result]), flush=True)
 
 if __name__ == '__main__':

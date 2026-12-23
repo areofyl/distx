@@ -54,3 +54,47 @@ assert json.load(open("../result"))["fetched"] == 0'
 	python3 -c 'import json
 assert json.load(open("../result"))["fetched"] == 1'
 fi
+
+# Even with an exact prediction, transfer the current version of an input.
+echo first > current
+probe --history ../history current
+python3 -c 'import json
+r = json.load(open("../result"))
+assert r["prefetched"] == 0 and r["fetched"] == 1'
+echo replacement > current
+probe --history ../history current
+python3 -c 'import json
+r = json.load(open("../result"))
+assert r["prefetched"] == r["hits"] == 1 and r["fetched"] == 0'
+if probe --history . current 2>../error; then exit 1; fi
+
+if [ "${2:-}" = --mount ]; then
+	predict() {
+		probe --mount --history ../builds \
+			--expect-sha256 672eb8316fec83f94119a4193f9fc552513d56a147502f8be4830e017d817831 \
+			checked --build sh -ec '
+				name=$(cat "$DISTX_SOURCE/choice")
+				cat "$DISTX_SOURCE/$name" > checked
+			'
+	}
+	echo verified > left
+	echo verified > right
+	echo left > choice
+	predict
+	# A bad reference result must leave the good history untouched.
+	cp ../builds/*.json ../good
+	echo right > choice
+	echo wrong > right
+	if predict 2>../error; then exit 1; fi
+	grep -q 'output differs from reference' ../error
+	cmp ../good ../builds/*.json
+	echo verified > right
+	predict
+	python3 -c 'import json
+r = json.load(open("../result"))
+assert r["prefetched"] == 2 and r["hits"] == r["fetched"] == 1'
+	predict
+	python3 -c 'import json
+r = json.load(open("../result"))
+assert r["prefetched"] == r["hits"] == 2 and r["fetched"] == 0'
+fi
