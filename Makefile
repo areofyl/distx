@@ -116,7 +116,11 @@ TEST_OBJECTS = .distx-test/main.o .distx-test/1.o .distx-test/2.o .distx-test/3.
 	.distx-test/4.o .distx-test/5.o .distx-test/6.o .distx-test/7.o \
 	.distx-test/8.o .distx-test/9.o .distx-test/10.o .distx-test/11.o
 
-.PHONY: test test-sync $(TEST_OBJECTS) clean
+.PHONY: test test-sync test-incremental $(TEST_OBJECTS) clean
+# Also covered by unittest discovery in test-sync.
+test-incremental: distx
+	python3 -B tests/test_incremental.py -v
+
 test-sync: distx
 	python3 -B -m unittest discover -s tests -p 'test_*.py'
 	sh tests/generic.sh $(ADAPTERS)
