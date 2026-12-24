@@ -8,6 +8,7 @@ import stat
 import struct
 import sys
 
+from .messages import invalid_links
 from .storage import private_dir
 from .transfer import native_library
 
@@ -92,6 +93,8 @@ class Workspace:
 		return files, old
 
 	def validate(self, files, old):
+		for name in invalid_links(files):
+			raise ValueError('distx: invalid workspace symlink: ' + name)
 		needed = []
 		batch = []
 		# The client walks directories in order. Pin just the current parent for
@@ -100,6 +103,11 @@ class Workspace:
 		with ExitStack() as directory:
 			for name, info in files.items():
 				record = old.get(name)
+				if isinstance(info, str):
+					path = self.destination(name)
+					if not record or record[0] != info or not path.is_symlink() or os.readlink(path) != info:
+						needed.append(name)
+					continue
 				if not record or info != record[0]:
 					# Keep the upload order identical to the manifest traversal.
 					if batch:
@@ -140,7 +148,7 @@ class Workspace:
 				mode = self.destination(name).lstat().st_mode
 			except FileNotFoundError:
 				continue
-			if not stat.S_ISREG(mode):
+			if not (stat.S_ISREG(mode) or (isinstance(old[name][0], str) and stat.S_ISLNK(mode))):
 				sys.exit('distx: input changed type on worker: ' + name)
 		return needed, removed
 
@@ -148,8 +156,7 @@ class Workspace:
 		# Only remove paths owned by the previous manifest. Keep build outputs.
 		for name in removed:
 			path = self.destination(name)
-			if stamp(path) is not None:
-				path.unlink()
+			path.unlink(missing_ok=True)
 			for parent in path.parents:
 				if parent == self.root:
 					break
@@ -160,7 +167,8 @@ class Workspace:
 		current = {name: old[name] for name in files if name in old}
 		for name, staged in inputs.targets.items():
 			path = self.destination(name, True)
-			os.chmod(staged, 0o700 if files[name][1] else 0o600)
+			if not isinstance(files[name], str):
+				os.chmod(staged, 0o700 if files[name][1] else 0o600)
 			os.replace(staged, path)
 			current[name] = [files[name], stamp(path)]
 		if inputs.targets or removed:

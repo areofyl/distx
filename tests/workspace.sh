@@ -741,6 +741,24 @@ fi
 	build_result
 )
 
+# A retargeted input must change the command's view in the same workspace.
+(
+	mkdir -p "$tmp/link-project/versions" "$tmp/link-project/include"
+	cd "$tmp/link-project"
+	printf v1 > versions/v1
+	printf v2 > versions/v2
+	ln -s ../versions/v1 include/current
+	test "$(remote --sync sh -ec 'test -L include/current && cat include/current')" = v1
+	rm include/current
+	ln -s ../versions/v2 include/current
+	test "$(remote --sync sh -ec 'test "$(readlink include/current)" = ../versions/v2 && cat include/current')" = v2
+	remote --sync sh -ec 'rm include/current && ln -s /missing include/current'
+	test "$(remote --sync cat include/current)" = v2
+	rm include/current
+	ln -s ../../outside include/current
+	remote --sync sh -ec 'test ! -L include/current && test ! -e include/current'
+)
+
 # Failed transfers must not launch a command or follow remote directory symlinks.
 if [ "${1:-}" != --connected ]; then
 	remote --sync sh -c 'ln -s "$HOME" unsafe'

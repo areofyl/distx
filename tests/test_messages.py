@@ -2,7 +2,7 @@
 import json
 import unittest
 
-from src.messages import MODES, Reply, Request, parse_reply, parse_request
+from src.messages import MODES, Reply, Request, invalid_links, parse_reply, parse_request
 
 class WorkspaceMessages(unittest.TestCase):
 	def test_request(self):
@@ -25,6 +25,15 @@ class WorkspaceMessages(unittest.TestCase):
 				reply._replace(reused=2), reply._replace(removed=-1), reply._replace(candidates='out')):
 			with self.assertRaises(ValueError):
 				parse_reply(list(invalid), files)
+
+	def test_symlink_targets(self):
+		files = {'src/source': ['hash', 0, 1], 'sub/good': '../src/source',
+			'dangling': 'missing', 'directory': 'src', 'absolute': '/src/source',
+			'escape': '../src/source', 'chain': 'sub/good', 'through-link': 'directory/source',
+			'through-file': 'src/source/../source', 'missing-parent': 'missing/../src/source'}
+		self.assertEqual(set(invalid_links(files)), set(files) - {'src/source', 'sub/good'})
+		with self.assertRaises(ValueError):
+			parse_reply([['sub/good'], 0, [], None, 0], files)
 
 	def test_mismatched_headers(self):
 		for parse in (parse_request, lambda fields: parse_reply(fields, {})):

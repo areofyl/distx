@@ -62,18 +62,21 @@ touch omitted
 		if test "$format" = paths; then set -- --print0; fi
 		"$distx" sync --dry-run "$@" . > "$tmp/with-links" 2> "$tmp/warnings"
 		printf '%s\n' '[distx] Skipped symlink "dangling" -> "no such file"' \
-			'[distx] Skipped symlink "link" -> "extra"' \
 			'[distx] Skipped symlink "sub/loop" -> ".."' > "$tmp/expected"
-		cmp "$tmp/expected" "$tmp/warnings"
-		"$distx" sync --dry-run "$@" --exclude dangling --exclude link --exclude sub/loop . \
+		sed 's/$/ (target must resolve to a synced regular file inside the project)/' "$tmp/expected" | cmp - "$tmp/warnings"
+		"$distx" sync --dry-run "$@" --exclude dangling --exclude sub/loop . \
 			> "$tmp/without-links" 2> "$tmp/warnings"
 		cmp "$tmp/with-links" "$tmp/without-links"
 		test ! -s "$tmp/warnings"
 	done
+	"$distx" sync --dry-run --print0 --include extra --include link . > "$tmp/names"
+	printf 'extra\0link\0' | cmp - "$tmp/names"
+	if "$distx" sync --dry-run --include link . > "$tmp/names" 2> "$tmp/warnings"; then exit 1; fi
+	test ! -s "$tmp/names"
 	git add link
 	"$distx" sync --dry-run --tracked . > "$tmp/names" 2> "$tmp/warnings"
 	test ! -s "$tmp/names"
-	test "$(cat "$tmp/warnings")" = '[distx] Skipped symlink "link" -> "extra"'
+	grep -Fq 'Skipped symlink "link" -> "extra" (target must resolve' "$tmp/warnings"
 	list=$tmp/inputs
 	printf 'sub/a file\nextra\nsub/a file' > "$list"
 	"$distx" sync --dry-run --inputs-from "$list" . > "$tmp/subset"

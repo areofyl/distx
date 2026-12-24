@@ -76,6 +76,11 @@ class Inputs:
 		self.targets = {}
 		first = {}
 		for index, name in enumerate(changed):
+			if isinstance(files[name], str):
+				staged = staging / ('link-' + str(index))
+				staged.symlink_to(files[name])
+				self.targets[name] = staged
+				continue
 			address, _, size = files[name]
 			if not ADDRESS.fullmatch(address) or type(size) is not int or size < 0:
 				sys.exit('distx: invalid input address or size')
@@ -154,8 +159,8 @@ class Inputs:
 	def trim(self, old):
 		# Keep the current and preceding manifests for short edit/revert cycles.
 		private_dir(self.pins.root)
-		keep = {info[0] for info in self.files.values()}
-		keep.update(info[0] for info, _ in old.values())
+		keep = {info[0] for info in self.files.values() if not isinstance(info, str)}
+		keep.update(info[0] for info, _ in old.values() if not isinstance(info, str))
 		expired = []
 		for path in self.pins.entries():
 			if path.name not in keep:

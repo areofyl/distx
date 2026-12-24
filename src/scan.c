@@ -115,10 +115,6 @@ void write_json_string(FILE *stream, const char *name) {
 	fputc('"', stream);
 }
 
-static bool is_preview(const struct selection *files) {
-	return files->format == SCAN_PREVIEW_HASHES || files->format == SCAN_PREVIEW_PATHS;
-}
-
 static void skipped(const struct selection *files, const char *name, const char *reason) {
 	if (!files->verbose)
 		return;
@@ -138,7 +134,7 @@ static int open_input(int root, char *name, char *link_target) {
 		int fd = openat(parent, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC |
 			(slash ? O_DIRECTORY : O_NONBLOCK));
 		int error = errno;
-		if (fd < 0 && !slash && link_target) {
+		if (fd < 0 && !slash) {
 			ssize_t n = readlinkat(parent, name, link_target, PATH_MAX + 1);
 			if (n > 0 && n <= PATH_MAX)
 				link_target[n] = '\0';
@@ -297,8 +293,8 @@ static int scan_directory(char path[PATH_MAX], size_t prefix, FILE *paths,
 			skipped(files, path + prefix, "path filter");
 			continue;
 		}
-		/* Preview links after the usual path and Git filters. */
-		if (!directory && !S_ISREG(st.st_mode) && !(is_preview(files) && S_ISLNK(st.st_mode))) {
+		/* Link eligibility also depends on the final set of regular inputs. */
+		if (!directory && !S_ISREG(st.st_mode) && !(files->format != SCAN_INVENTORY && S_ISLNK(st.st_mode))) {
 			skipped(files, path + prefix, "symlink or special file");
 			continue;
 		}
@@ -497,21 +493,29 @@ static int write_inputs(const char *directory, FILE *paths, FILE *ignored, FILE 
 		} else {
 			char target[PATH_MAX + 1];
 			target[0] = '\0';
-			int fd = open_input(index->root, name, is_preview(index->files) ? target : NULL);
-			if (fd < 0) {
-				if (*target) {
-					fputs("[distx] Skipped symlink ", stderr);
-					write_json_string(stderr, name);
-					fputs(" -> ", stderr);
-					write_json_string(stderr, target);
-					fputc('\n', stderr);
-					continue;
+			int fd = open_input(index->root, name, target);
+			if (fd < 0 && *target) {
+				if (!first)
+					fputc(',', manifest);
+				first = false;
+				write_json_string(manifest, name);
+				fputs(":{\"link\":", manifest);
+				write_json_string(manifest, target);
+				bool required = index->inputs.count != 0;
+				for (size_t i = 0; i < index->files->count; i++) {
+					struct path_rule *rule = &index->files->rules[i];
+					if (!rule->exclude && rule->length == (size_t)length - 1 &&
+							!memcmp(rule->name, name, rule->length))
+						required = true;
 				}
+				fprintf(manifest, ",\"required\":%d,\"selected\":%d}", required,
+					index->inputs.count || index->files->limited || contains(&index->git, name, false));
+			} else if (fd < 0) {
 				perror(path);
 				goto done;
-			}
-			if (hash_file(fd, path, name, manifest, &first, index))
+			} else if (hash_file(fd, path, name, manifest, &first, index)) {
 				goto done;
+			}
 		}
 		selected(index->files, name, false, true);
 		matched++;

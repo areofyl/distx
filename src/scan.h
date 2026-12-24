@@ -21,7 +21,7 @@ struct path_rule {
 
 enum output_mode { OUTPUT_EXPLICIT, OUTPUT_REUSE, OUTPUT_REPORT, OUTPUT_AUTO };
 
-enum scan_format { SCAN_MANIFEST, SCAN_INVENTORY, SCAN_PREVIEW_HASHES, SCAN_PREVIEW_PATHS };
+enum scan_format { SCAN_MANIFEST, SCAN_INVENTORY, SCAN_PREVIEW_PATHS };
 
 struct selection {
 	const char *inputs_from;

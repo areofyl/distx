@@ -17,7 +17,7 @@ from . import storage
 from .artifacts import artifact_stamp, ArtifactCache, InstalledOutputs, local_artifacts, output_path, receive_outputs, report_time
 from .changes import local_build
 from .hooks import adapters
-from .messages import MODES, Request, parse_reply
+from .messages import MODES, Request, invalid_links, parse_reply
 from .transfer import BLOCK, SIZE, compression_mode, fingerprint, read_exact, send_blocks
 
 def open_input(name):
@@ -51,9 +51,27 @@ def read_local(fd):
 	with os.fdopen(fd, 'rb') as stream:
 		return json.loads(os.fsdecode(stream.read()))
 
+def unpack_links(files):
+	links = {name: info for name, info in files.items() if isinstance(info, dict)}
+	for name, info in links.items():
+		files[name] = info['link']
+	return links
+
+def filter_links(files, links, warn):
+	for name in invalid_links(files):
+		message = ('[distx] Skipped symlink ' + json.dumps(name) + ' -> ' + json.dumps(files[name])
+			+ ' (target must resolve to a synced regular file inside the project)')
+		if links[name]['required']:
+			sys.exit(message)
+		if warn:
+			print(message, file=sys.stderr)
+		del files[name]
+
 def prepare_inputs(files, preview=False):
 	identities, inputs = {}, set()
 	for name, info in files.items():
+		if isinstance(info, str):
+			continue
 		dev, ino, mode, sec, ns, csec, cns, selected = info.pop()
 		identities[name] = (dev, ino, mode, info[2], sec * 10**9 + ns, csec * 10**9 + cns)
 		if not info[0]:
@@ -93,7 +111,9 @@ def workspace(manifest, host, receiver, worker=None, client=None, cache=None):
 	automatic = mode == 'auto'
 	command = request['command']
 	files = request['files']
+	links = unpack_links(files)
 	identities, inputs = prepare_inputs(files)
+	inputs.update(name for name, info in links.items() if info['selected'])
 	outputs = [str(output_path(name)) for name in request['outputs']]
 	requested = set(outputs)
 	if outputs:
@@ -108,6 +128,7 @@ def workspace(manifest, host, receiver, worker=None, client=None, cache=None):
 	# Previously returned binaries in the project root must not be uploaded
 	# as sources on the next sync, even when the caller switches commands.
 	installed = InstalledOutputs(key, files, inputs)
+	filter_links(files, links, verbose)
 	if not automatic and not requested:
 		installed = None
 	compress = compression_mode('zstd') if os.environ.get('DISTX_COMPRESS') != '0' else None
@@ -208,8 +229,9 @@ def workspace(manifest, host, receiver, worker=None, client=None, cache=None):
 				print(f'[distx] Manifest delta: {len(update[1])} updated, {len(update[2])} removed',
 					file=sys.stderr)
 			unchanged = len(files) - len(needed) - plan.reused
+			reuse_label = 'updated without upload' if links else 'reused by content'
 			print(f'[distx] Sync: {len(needed)} sent, {unchanged} unchanged, '
-				f'{plan.removed} removed, {plan.reused} reused by content', file=sys.stderr)
+				f'{plan.removed} removed, {plan.reused} {reuse_label}', file=sys.stderr)
 			if inline is not None and not needed and not manifest_retry:
 				print('[distx] Sync and build sent in one request', file=sys.stderr)
 			if needed:
@@ -289,18 +311,22 @@ def main(receiver):
 		if sys.argv[1] == '--preview':
 			os.chdir(sys.argv[2])
 			files = read_local(0)
+			links = unpack_links(files)
 			names_only = sys.argv[3:] == ['--print0']
 			if names_only:
-				selected = {name for name, explicit in files.items() if explicit}
+				selected = {name for name, explicit in files.items() if explicit and not isinstance(explicit, str)}
 			else:
 				_, selected = prepare_inputs(files, preview=True)
+			selected.update(name for name, info in links.items() if info['selected'])
 			InstalledOutputs(workspace_key(), files, selected)
+			filter_links(files, links, True)
 			if names_only:
 				for name in files:
 					sys.stdout.buffer.write(os.fsencode(name) + b'\0')
 			else:
 				for name, info in files.items():
-					print(info[0], name, sep='  ')
+					digest = hashlib.sha256(os.fsencode(info)).hexdigest() if isinstance(info, str) else info[0]
+					print(digest, name, sep='  ')
 			return
 		if sys.argv[1] == '--storage':
 			def invoke(host, request):
