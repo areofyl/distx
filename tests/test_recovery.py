@@ -146,6 +146,7 @@ class Recovery(unittest.TestCase):
 		tree = project / 'tree'
 		self.assertFalse(any(tree.iterdir()))
 		self.assertFalse((project / 'manifest.json').exists())
+		self.assertFalse((project / 'objects').exists())
 		self.assertFalse((project / 'incoming').exists())
 		self.build()
 		self.assertEqual((tree / 'sub/link').read_bytes(), self.source.read_bytes())

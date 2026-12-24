@@ -58,7 +58,10 @@ for key in ('a' * 64, 'b' * 64):
 	project = private_dir(base / key)
 	private_dir(project / 'tree')
 	(project / 'lock').touch()
-	request = Inputs(project, private_dir(project / 'stage'), files, ['dep'])
+	stage = private_dir(project / 'stage')
+	# The second publisher has a fresh tree and a staged pin directory.
+	fresh = private_dir(stage / 'tree') if requests else None
+	request = Inputs(project, stage, files, ['dep'], fresh)
 	assert request.uploads == ['dep']
 	requests.append(request)
 wire = b''.join(SIZE.pack(len(block)) + block for block in
@@ -71,6 +74,7 @@ for request in requests:
 pool = ObjectStore(base / 'objects')
 for request in requests:
 	assert request.pins.path(address).samefile(pool.path(address))
+	assert list(request.pins.entries()) == [request.pins.path(address)]
 # Both digest formats shard on content, never on the b3- prefix.
 assert pool.path('b3-' + address).parent.name == address[:2]
 assert requests[0].pins.path(address).parent.name == address[:2]
@@ -105,6 +109,21 @@ manage('remove', 'a' * 64, True)
 assert pool.path(address).samefile(requests[1].pins.path(address))
 manage('prune', 0, True)
 assert not pool.path(address).exists()
+
+# A bad shared object must be repaired on first use without retaining
+# the bad inode or scratch files in the new pin directory.
+project = private_dir(root / 'corrupt')
+stage = private_dir(project / 'stage')
+with object_pool(root) as pool:
+	pool.path(address).write_bytes(b'x' * len(payload))
+with pool.path(address).open('rb') as bad:
+	request = Inputs(project, stage, files, ['dep'], private_dir(stage / 'tree'))
+	assert request.uploads == ['dep']
+	request.receive(BytesIO(wire), None, False)
+	assert bad.read() == b'x' * len(payload)
+assert request.pins.path(address).samefile(pool.path(address))
+assert pool.path(address).read_bytes() == payload
+assert list(request.pins.path(address).parent.iterdir()) == [request.pins.path(address)]
 
 PY
 cd "$tmp/first project"

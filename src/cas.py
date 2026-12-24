@@ -65,12 +65,18 @@ class Inputs:
 	def __init__(self, project, staging, files, changed, fresh=None):
 		self.workspaces = project.parent
 		self.pins = ObjectStore(project / 'objects')
-		if changed:
+		# On first use, cache hits and uploads can share a single staged
+		# pin directory. Never replace an existing workspace's pin set.
+		self.new_pins = fresh is not None and not os.path.lexists(self.pins.root)
+		if self.new_pins:
+			self.blobs = ObjectStore(private_dir(staging / 'objects'))
+		else:
+			self.blobs = ObjectStore(staging)
+		if changed and not self.new_pins:
 			private_dir(self.pins.root)
 			self.pins.migrate()
 		self.staging = staging
 		self.fresh = fresh
-		self.blobs = ObjectStore(staging)
 		self.files = files
 		self.uploads = []
 		self.copies = {}
@@ -93,17 +99,22 @@ class Inputs:
 				self.copies[name] = origin
 				continue
 			first[address] = name
+		pins = self.blobs if self.new_pins else self.pins
 		if first:
 			# Pin the inode before verification. Removing a different checkout
 			# cannot invalidate our copy, even while this command is running.
 			with object_pool(self.workspaces) as pool:
 				for address in first:
 					try:
-						os.link(pool.path(address), self.pins.path(address), follow_symlinks=False)
+						os.link(pool.path(address), pins.path(address), follow_symlinks=False)
 					except (FileExistsError, FileNotFoundError):
 						pass
 		for address, name in first.items():
-			if not restore(self.pins.path(address), self.targets[name], address, files[name][2]):
+			pin = pins.path(address)
+			if not restore(pin, self.targets[name], address, files[name][2]):
+				if self.new_pins:
+					# Discard a corrupt hit before creating a private upload.
+					pin.unlink(missing_ok=True)
 				self.uploads.append(name)
 
 	def receive(self, source, codec, inline, timings=None):
@@ -123,6 +134,8 @@ class Inputs:
 			start = perf_counter()
 		if self.uploads:
 			self.publish()
+		if self.new_pins:
+			os.replace(self.blobs.root, self.pins.root)
 		if timings is not None:
 			timings['publish'] = perf_counter() - start
 		# A command can rewrite any input. Never hard-link it to an object or sibling.
@@ -140,24 +153,29 @@ class Inputs:
 				try:
 					os.link(blob, pool.path(address))
 				except FileExistsError:
-					candidate = blob.with_name('existing-' + address)
+					candidate = self.staging / ('existing-' + address)
 					os.link(pool.path(address), candidate, follow_symlinks=False)
 					conflicts[address] = candidate, size
 				else:
-					os.replace(blob, self.pins.path(address))
+					if not self.new_pins:
+						os.replace(blob, self.pins.path(address))
 		for address, (candidate, size) in conflicts.items():
+			blob = self.blobs.path(address)
 			if restore(candidate, None, address, size):
-				os.replace(candidate, self.pins.path(address))
+				os.replace(candidate, blob if self.new_pins else self.pins.path(address))
 			else:
 				# Repair both names atomically without modifying the bad
 				# inode in place. Other workspaces verify their own links.
-				blob = self.blobs.path(address)
 				with object_pool(self.workspaces) as pool:
 					os.replace(blob, pool.path(address))
 					os.link(pool.path(address), blob)
-					os.replace(blob, self.pins.path(address))
+					if not self.new_pins:
+						os.replace(blob, self.pins.path(address))
 
 	def trim(self, old):
+		if self.new_pins:
+			# The new directory contains only this manifest's objects.
+			return
 		# Keep the current and preceding manifests for short edit/revert cycles.
 		private_dir(self.pins.root)
 		keep = {info[0] for info in self.files.values() if not isinstance(info, str)}
