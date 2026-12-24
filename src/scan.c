@@ -115,6 +115,10 @@ void write_json_string(FILE *stream, const char *name) {
 	fputc('"', stream);
 }
 
+static bool is_preview(const struct selection *files) {
+	return files->format == SCAN_PREVIEW_HASHES || files->format == SCAN_PREVIEW_PATHS;
+}
+
 static void skipped(const struct selection *files, const char *name, const char *reason) {
 	if (!files->verbose)
 		return;
@@ -125,7 +129,7 @@ static void skipped(const struct selection *files, const char *name, const char 
 
 /* Git filtering separates enumeration from hashing. Reopen each component
  * under the scanned root without following a directory replaced by a link. */
-static int open_input(int root, char *name) {
+static int open_input(int root, char *name, char *link_target) {
 	int parent = root;
 	for (;;) {
 		char *slash = strchr(name, '/');
@@ -134,6 +138,13 @@ static int open_input(int root, char *name) {
 		int fd = openat(parent, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC |
 			(slash ? O_DIRECTORY : O_NONBLOCK));
 		int error = errno;
+		if (fd < 0 && !slash && link_target) {
+			ssize_t n = readlinkat(parent, name, link_target, PATH_MAX + 1);
+			if (n > 0 && n <= PATH_MAX)
+				link_target[n] = '\0';
+			else
+				link_target[0] = '\0';
+		}
 		if (parent != root)
 			close(parent);
 		if (slash)
@@ -147,14 +158,9 @@ static int open_input(int root, char *name) {
 	}
 }
 
-static int hash_file(const char *path, char *relative, FILE *manifest, bool *first,
+static int hash_file(int fd, const char *path, char *relative, FILE *manifest, bool *first,
 		const struct index_paths *index) {
 	bool input = index->inputs.count || index->files->limited || contains(&index->git, relative, false);
-	int fd = open_input(index->root, relative);
-	if (fd < 0) {
-		perror(path);
-		return 1;
-	}
 	struct stat st;
 	if (fstat(fd, &st) || !S_ISREG(st.st_mode)) {
 		fprintf(stderr, "distx: file changed during scan: %s\n", path);
@@ -291,7 +297,8 @@ static int scan_directory(char path[PATH_MAX], size_t prefix, FILE *paths,
 			skipped(files, path + prefix, "path filter");
 			continue;
 		}
-		if (!directory && !S_ISREG(st.st_mode)) {
+		/* Preview links after the usual path and Git filters. */
+		if (!directory && !S_ISREG(st.st_mode) && !(is_preview(files) && S_ISLNK(st.st_mode))) {
 			skipped(files, path + prefix, "symlink or special file");
 			continue;
 		}
@@ -480,7 +487,6 @@ static int write_inputs(const char *directory, FILE *paths, FILE *ignored, FILE 
 			continue;
 		}
 		memcpy(path + prefix, name, length);
-		selected(index->files, name, false, true);
 		/* Recording needs the eligible paths before the build, without reading
 		 * every file in a potentially very large source tree. */
 		if (names_only) {
@@ -488,9 +494,26 @@ static int write_inputs(const char *directory, FILE *paths, FILE *ignored, FILE 
 				perror("input inventory");
 				goto done;
 			}
-		} else if (hash_file(path, name, manifest, &first, index)) {
-			goto done;
+		} else {
+			char target[PATH_MAX + 1];
+			target[0] = '\0';
+			int fd = open_input(index->root, name, is_preview(index->files) ? target : NULL);
+			if (fd < 0) {
+				if (*target) {
+					fputs("[distx] Skipped symlink ", stderr);
+					write_json_string(stderr, name);
+					fputs(" -> ", stderr);
+					write_json_string(stderr, target);
+					fputc('\n', stderr);
+					continue;
+				}
+				perror(path);
+				goto done;
+			}
+			if (hash_file(fd, path, name, manifest, &first, index))
+				goto done;
 		}
+		selected(index->files, name, false, true);
 		matched++;
 	}
 	if (index->inputs.count && matched != index->inputs.count) {

@@ -172,6 +172,8 @@ int main(int argc, char *argv[]) {
 	enum sync_mode sync = build ? SYNC_ON : SYNC_AUTO;
 	char *host = NULL;
 	struct selection files = {.mode = build ? OUTPUT_AUTO : OUTPUT_EXPLICIT};
+	if (preview)
+		files.format = SCAN_PREVIEW_HASHES;
 	int i = preview ? 3 : 2;
 	while (i < argc) {
 		if (preview && !strcmp(argv[i], "--print0")) {

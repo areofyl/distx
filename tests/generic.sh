@@ -53,6 +53,27 @@ touch omitted
 	printf right > 'sub/a file'
 	printf value > extra
 	ln -s extra link
+	ln -s "no such file" dangling
+	ln -s .. sub/loop
+	ln -s extra ignored-link
+	echo ignored-link >> .gitignore
+	for format in hashes paths; do
+		set --
+		if test "$format" = paths; then set -- --print0; fi
+		"$distx" sync --dry-run "$@" . > "$tmp/with-links" 2> "$tmp/warnings"
+		printf '%s\n' '[distx] Skipped symlink "dangling" -> "no such file"' \
+			'[distx] Skipped symlink "link" -> "extra"' \
+			'[distx] Skipped symlink "sub/loop" -> ".."' > "$tmp/expected"
+		cmp "$tmp/expected" "$tmp/warnings"
+		"$distx" sync --dry-run "$@" --exclude dangling --exclude link --exclude sub/loop . \
+			> "$tmp/without-links" 2> "$tmp/warnings"
+		cmp "$tmp/with-links" "$tmp/without-links"
+		test ! -s "$tmp/warnings"
+	done
+	git add link
+	"$distx" sync --dry-run --tracked . > "$tmp/names" 2> "$tmp/warnings"
+	test ! -s "$tmp/names"
+	test "$(cat "$tmp/warnings")" = '[distx] Skipped symlink "link" -> "extra"'
 	list=$tmp/inputs
 	printf 'sub/a file\nextra\nsub/a file' > "$list"
 	"$distx" sync --dry-run --inputs-from "$list" . > "$tmp/subset"
