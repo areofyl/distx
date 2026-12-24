@@ -112,6 +112,28 @@ int main(void) { printf("%s %d\\n", VERSION, value()); }
 		self.assertEqual(self.compare('remove dependency', command, 'app'), b'second 42\n')
 		self.assertFalse((tree / 'renamed.h').exists())
 
+	def test_retarget_header(self):
+		# Both headers reach the worker before the first executable is built.
+		# Make follows the symlink when checking its prerequisite's mtime.
+		self.connect()
+		p = self.project
+		(p / 'include').mkdir()
+		(p / 'Makefile').write_text('app: main.c include/current.h\n\t$(CC) main.c -o app\n')
+		(p / 'main.c').write_text('#include <stdio.h>\n#include "include/current.h"\n'
+			'int main(void) { puts(VALUE); }\n')
+		for version in ('one', 'two'):
+			(p / f'{version}.h').write_text(f'#define VALUE "{version}"\n')
+		link = p / 'include/current.h'
+		for version in ('one', 'two', 'one'):
+			link.unlink(missing_ok=True)
+			link.symlink_to(f'../{version}.h')
+			actual = self.compare(f'link to {version}.h', [MAKE, 'app'], 'app')
+			self.assertEqual(actual, f'{version}\n'.encode())
+		tree, = (self.worker / '.distx/workspaces').glob('*/tree')
+		stamp = (tree / 'app').stat().st_mtime_ns
+		self.compare('unchanged link', [MAKE, 'app'], 'app')
+		self.assertEqual((tree / 'app').stat().st_mtime_ns, stamp)
+
 	@unittest.skipUnless(shutil.which('cargo') and shutil.which('rustc'), 'needs Cargo and rustc')
 	def test_cargo(self):
 		self.connect()

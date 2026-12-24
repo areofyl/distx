@@ -96,6 +96,7 @@ class Workspace:
 		for name in invalid_links(files):
 			raise ValueError('distx: invalid workspace symlink: ' + name)
 		needed = []
+		refresh = set()
 		batch = []
 		# The client walks directories in order. Pin just the current parent for
 		# this validation pass, then close it before any uploads or commands.
@@ -107,6 +108,11 @@ class Workspace:
 					path = self.destination(name)
 					if not record or record[0] != info or not path.is_symlink() or os.readlink(path) != info:
 						needed.append(name)
+						# Timestamp-based builds stat the referent. Reinstall it from
+						# the cache so an older target invalidates dependent outputs.
+						target = os.path.normpath(os.path.join(os.path.dirname(name), info))
+						if target in old:
+							refresh.add(target)
 					continue
 				if not record or info != record[0]:
 					# Keep the upload order identical to the manifest traversal.
@@ -141,6 +147,9 @@ class Workspace:
 					needed.append(name)
 			if batch:
 				check_batch(fd, batch, needed)
+		if refresh:
+			refresh.difference_update(needed)
+			needed.extend(sorted(refresh))
 		removed = old.keys() - files.keys()
 		# Check all removals before changing the tree or acknowledging the manifest.
 		for name in removed:
