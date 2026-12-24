@@ -36,6 +36,12 @@ validate_batch = load_validator()
 pack_stamp = struct.Struct('=QQqqQ').pack
 MAX_BATCH = 256
 
+def path_parts(name):
+	parts = name.split('/')
+	if any(part in ('', '.', '..') or '\0' in part for part in parts):
+		sys.exit("distx: invalid workspace path")
+	return parts
+
 def check_batch(fd, batch, needed):
 	# Amortize the Python/C boundary over files sharing a directory descriptor.
 	if len(batch) >= 16:
@@ -59,9 +65,7 @@ class Workspace:
 		self.manifest = project / 'manifest.json'
 
 	def destination(self, name, create=False):
-		parts = name.split('/')
-		if any(part in ('', '.', '..') for part in parts):
-			sys.exit("distx: invalid workspace path")
+		parts = path_parts(name)
 		parent = self.root
 		for part in parts[:-1]:
 			parent /= part
@@ -70,6 +74,23 @@ class Workspace:
 			if parent.is_symlink():
 				sys.exit("distx: symlink in workspace path " + name)
 		return parent / parts[-1]
+
+	def stage_tree(self, directory, files, old):
+		# An empty manifest can still have build products in the tree.
+		if old or not files or any(self.root.iterdir()):
+			return None
+		root = directory / 'tree'
+		root.mkdir(mode=0o700)
+		# Create parents once in a private, empty tree, before any links.
+		parents = set()
+		for name in files:
+			parent = root
+			for part in path_parts(name)[:-1]:
+				parent /= part
+				if parent not in parents:
+					parent.mkdir()
+					parents.add(parent)
+		return root
 
 	def identity(self, digest):
 		return self.project.name, digest, stamp(self.manifest)
@@ -175,11 +196,15 @@ class Workspace:
 					break
 		current = {name: old[name] for name in files if name in old}
 		for name, staged in inputs.targets.items():
-			path = self.destination(name, True)
+			path = inputs.fresh / name if inputs.fresh else self.destination(name, True)
 			if not isinstance(files[name], str):
 				os.chmod(staged, 0o700 if files[name][1] else 0o600)
-			os.replace(staged, path)
+			if staged != path:
+				os.replace(staged, path)
 			current[name] = [files[name], stamp(path)]
+		if inputs.fresh:
+			# Renaming the parent leaves the recorded file stamps intact.
+			os.replace(inputs.fresh, self.root)
 		if inputs.targets or removed:
 			saved = inputs.staging / 'manifest'
 			saved.write_text(json.dumps(current))

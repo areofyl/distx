@@ -65,7 +65,8 @@ class Session:
 		with staging(tree.project) as directory:
 			if request.profile:
 				start = perf_counter()
-			inputs = Inputs(tree.project, directory, files, needed)
+			fresh = tree.stage_tree(directory, files, old)
+			inputs = Inputs(tree.project, directory, files, needed, fresh)
 			if request.profile:
 				timings['lookup'] = perf_counter() - start
 			reply = Reply(uploads=inputs.uploads, removed=len(removed), candidates=build.candidates,

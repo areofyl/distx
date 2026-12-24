@@ -62,13 +62,14 @@ class Incoming:
 		return True
 
 class Inputs:
-	def __init__(self, project, staging, files, changed):
+	def __init__(self, project, staging, files, changed, fresh=None):
 		self.workspaces = project.parent
 		self.pins = ObjectStore(project / 'objects')
 		if changed:
 			private_dir(self.pins.root)
 			self.pins.migrate()
 		self.staging = staging
+		self.fresh = fresh
 		self.blobs = ObjectStore(staging)
 		self.files = files
 		self.uploads = []
@@ -84,7 +85,7 @@ class Inputs:
 			address, _, size = files[name]
 			if not ADDRESS.fullmatch(address) or type(size) is not int or size < 0:
 				sys.exit('distx: invalid input address or size')
-			self.targets[name] = self.blobs.path(address).with_name(str(index))
+			self.targets[name] = fresh / name if fresh else self.blobs.path(address).with_name(str(index))
 			if address in first:
 				origin = first[address]
 				if files[origin][2] != size:

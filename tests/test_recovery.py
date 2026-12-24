@@ -134,6 +134,34 @@ class Recovery(unittest.TestCase):
 	def test_upload_disconnect(self):
 		self.interrupted_upload('upload')
 
+	def test_first_upload_disconnect(self):
+		self.source.write_bytes(os.urandom(512 * 1024))
+		sub = self.project / 'sub'
+		sub.mkdir()
+		(sub / 'copy').write_bytes(self.source.read_bytes())
+		(sub / 'copy').chmod(0o755)
+		(sub / 'link').symlink_to('../input')
+		self.build('upload')
+		project = self.workspace()
+		tree = project / 'tree'
+		self.assertFalse(any(tree.iterdir()))
+		self.assertFalse((project / 'manifest.json').exists())
+		self.assertFalse((project / 'incoming').exists())
+		self.build()
+		self.assertEqual((tree / 'sub/link').read_bytes(), self.source.read_bytes())
+		self.assertEqual(os.readlink(tree / 'sub/link'), '../input')
+		self.assertFalse((tree / 'sub/copy').samefile(tree / 'input'))
+		self.assertTrue(os.access(tree / 'sub/copy', os.X_OK))
+		self.assertFalse(os.access(tree / 'input', os.X_OK))
+
+	def test_existing_outputs_without_manifest(self):
+		self.source.write_bytes(os.urandom(512 * 1024))
+		self.build('upload')
+		tree = self.workspace() / 'tree'
+		(tree / 'keep').write_bytes(b'old output')
+		self.build()
+		self.assertEqual((tree / 'keep').read_bytes(), b'old output')
+
 	def test_worker_killed_during_upload(self):
 		self.interrupted_upload('kill-upload')
 
