@@ -84,7 +84,7 @@ Preview the upload from the project root.
 distx sync --dry-run .
 ```
 
-If a file is absent, check whether it is a symlink, ignored by Git or excluded by a filter.
+If a file is absent, check the Git ignores and input filters. For a symlink, check the preview warnings and make sure both the link and its regular-file target are selected. Use a relative target that stays inside the project and resolves without passing through another symlink.
 With `--adapters`, preview the extra exclusions for generated files using `distx sync --dry-run --adapters .`.
 Use `git check-ignore -v -- path/to/file` in a Git checkout to find the matching rule.
 Generate missing build products on the worker.

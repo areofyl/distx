@@ -33,7 +33,7 @@ distx --version
 ## Build on another machine
 
 Replace `builder` with a trusted SSH host. From your project's root, preview the files distx will send.
-Check for private files, including untracked ones. By default, distx skips symlinks and Git-ignored files.
+Check for private files, including untracked ones. distx preserves relative symlinks to regular files included in the sync. The preview warns about skipped links. Git-ignored files stay out of the workspace.
 
 ```sh
 distx sync --dry-run .

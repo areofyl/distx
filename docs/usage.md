@@ -51,7 +51,9 @@ distx sync --dry-run .
 ```
 
 The preview lists relative paths and BLAKE3 or SHA-256 hashes locally.
-It skips symlinks, Git-ignored files in a repository and private paths such as `.git` and `.env`.
+It skips Git-ignored files in a repository and private paths such as `.git` and `.env`.
+A relative symlink is preserved when its target is a regular file in the same sync. The preview lists the link as an input and hashes its target text.
+Absolute links, links through other symlinks, and links to directories, missing files or excluded targets are skipped. The preview prints the skipped path and target to stderr.
 Generic mode can include generated files in `build` and `target`.
 Use `--tracked` for tracked files only or `--exclude build` to omit that directory.
 Apply the same filters to the preview and the build.
