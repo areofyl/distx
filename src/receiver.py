@@ -66,6 +66,9 @@ class Session:
 			if request.profile:
 				start = perf_counter()
 			fresh = tree.stage_tree(directory, files, old)
+			if request.profile:
+				timings['install'] = perf_counter() - start
+				start = perf_counter()
 			inputs = Inputs(tree.project, directory, files, needed, fresh)
 			if request.profile:
 				timings['lookup'] = perf_counter() - start
@@ -81,7 +84,7 @@ class Session:
 				start = perf_counter()
 			current = tree.install(files, old, inputs, removed)
 			if request.profile:
-				timings['install'] = perf_counter() - start
+				timings['install'] += perf_counter() - start
 		if self.persistent:
 			self.manifest = Manifest(tree.identity(digest), files, current)
 
