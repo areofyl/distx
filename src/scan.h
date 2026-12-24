@@ -10,7 +10,9 @@ struct names {
 };
 
 size_t name_position(const struct names *index, const char *name);
-int scan_inventory(struct names *names);
+/* When links are present, targets maps each input to its regular file's
+ * index. Regular files map to themselves, ineligible links to names->count. */
+int scan_inventory(struct names *names, size_t **targets);
 void free_names(struct names *names);
 
 struct path_rule {
@@ -21,7 +23,7 @@ struct path_rule {
 
 enum output_mode { OUTPUT_EXPLICIT, OUTPUT_REUSE, OUTPUT_REPORT, OUTPUT_AUTO };
 
-enum scan_format { SCAN_MANIFEST, SCAN_INVENTORY, SCAN_PREVIEW_PATHS };
+enum scan_format { SCAN_MANIFEST, SCAN_PREVIEW_PATHS };
 
 struct selection {
 	const char *inputs_from;
@@ -31,6 +33,7 @@ struct selection {
 	size_t output_count;
 	enum output_mode mode;
 	enum scan_format format;
+	FILE *inventory_links; /* Recording only. Collect link names alongside the file list. */
 	bool tracked_only, limited, verbose, generic;
 };
 

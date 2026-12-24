@@ -107,6 +107,27 @@ touch omitted
 		if "$distx" sync --dry-run --inputs-from "$list" $flags . 2>"$tmp/log"; then exit 1; fi
 	done
 	if test "$(uname -s)" = Linux; then
+		# A trace through a relative link must replay with the original layout.
+		ln -s '../sub/a file' sub.x/current
+		ln -s sub.x/current chain
+		ln -s ignored hidden
+		ln -s .env private
+		ln -s "$PWD/extra" absolute
+		ln -s ../inputs outside
+		"$distx" record-inputs "$tmp/links" sh -ec '
+			cat sub.x/current sub.x/current link >/dev/null
+			for name in chain hidden private absolute outside dangling sub/loop ignored-link; do
+				test -L "$name"
+			done
+		'
+		printf '%s\n' extra link 'sub.x/current' 'sub/a file' > "$tmp/expected"
+		cmp "$tmp/expected" "$tmp/links"
+		"$distx" run --inputs-from "$tmp/links" --host example sh -ec '
+			test -L sub.x/current
+			test -L link
+			cat sub.x/current link
+		' </dev/null > "$tmp/value"
+		test "$(cat "$tmp/value")" = rightvalue
 		printf stdin | "$distx" record-inputs "$tmp/reads" sh -ec \
 			'cat ignored .env "sub/a file" "sub/a file" > generated; cat generated -' > "$tmp/read"
 		test "$(cat "$tmp/read")" = rightrightstdin

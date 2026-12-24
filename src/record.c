@@ -14,6 +14,7 @@ struct inventory {
 	char root[PATH_MAX];
 	size_t prefix;
 	struct names files;
+	size_t *targets;
 	bool *seen;
 	size_t count;
 };
@@ -44,8 +45,15 @@ static void observe(void *context, const char *path) {
 
 	const char *name = resolved + inventory->prefix + 1;
 	size_t i = name_position(&inventory->files, name);
-	if (i < inventory->files.count && !inventory->seen[i] && !strcmp(inventory->files.names[i], name)) {
-		inventory->seen[i] = true;
+	if (i == inventory->files.count || inventory->seen[i] || strcmp(inventory->files.names[i], name))
+		return;
+	size_t target = inventory->targets ? inventory->targets[i] : i;
+	if (target == inventory->files.count)
+		return;
+	inventory->seen[i] = true;
+	inventory->count++;
+	if (!inventory->seen[target]) {
+		inventory->seen[target] = true;
 		inventory->count++;
 	}
 }
@@ -101,7 +109,7 @@ int record_inputs(char *args[]) {
 	}
 	inventory.prefix = strlen(inventory.root);
 	int status = 1;
-	if (scan_inventory(&inventory.files))
+	if (scan_inventory(&inventory.files, &inventory.targets))
 		goto done;
 	inventory.seen = calloc(inventory.files.count + 1, sizeof(bool));
 	if (!inventory.seen) {
@@ -125,6 +133,7 @@ int record_inputs(char *args[]) {
 		}
 	}
 done:
+	free(inventory.targets);
 	free(inventory.seen);
 	free_names(&inventory.files);
 	return status;

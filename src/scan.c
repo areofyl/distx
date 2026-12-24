@@ -294,8 +294,8 @@ static int scan_directory(char path[PATH_MAX], size_t prefix, FILE *paths,
 			continue;
 		}
 		/* Link eligibility also depends on the final set of regular inputs. */
-		if (!directory && !S_ISREG(st.st_mode) && !(files->format != SCAN_INVENTORY && S_ISLNK(st.st_mode))) {
-			skipped(files, path + prefix, "symlink or special file");
+		if (!directory && !S_ISREG(st.st_mode) && !S_ISLNK(st.st_mode)) {
+			skipped(files, path + prefix, "special file");
 			continue;
 		}
 		bool skip = generated || (!files->generic && tools.generated && tools.generated(name, directory));
@@ -308,7 +308,9 @@ static int scan_directory(char path[PATH_MAX], size_t prefix, FILE *paths,
 		if (directory) {
 			status = scan_directory(path, prefix, paths, index, skip);
 		} else {
-			if (fprintf(paths, "%s%c", path + prefix, 0) < 0) {
+			FILE *links = files->inventory_links;
+			if (fprintf(paths, "%s%c", path + prefix, 0) < 0 ||
+					(links && S_ISLNK(st.st_mode) && fprintf(links, "%s%c", path + prefix, 0) < 0)) {
 				perror("workspace paths");
 				status = 1;
 			}
@@ -469,7 +471,7 @@ static int write_inputs(const char *directory, FILE *paths, FILE *ignored, FILE 
 	size_t matched = 0;
 	int status = 1;
 	bool first = true;
-	bool names_only = index->files->format == SCAN_INVENTORY;
+	bool names_only = index->files->inventory_links != NULL;
 	if (!names_only)
 		fputc('{', manifest);
 	while ((length = getdelim(&name, &capacity, 0, paths)) >= 0) {
@@ -601,18 +603,94 @@ done:
 	return status;
 }
 
-int scan_inventory(struct names *names) {
-	struct selection files = {.generic = true, .format = SCAN_INVENTORY};
+/* Resolve only against the filtered inventory. A symlink is eligible when
+ * every intermediate component is a project directory and the leaf is a
+ * regular input. Never follow a link to discover a new input. */
+static size_t link_destination(const struct names *files, const struct names *links,
+		const char *name, const char *target) {
+	if (*target == '/')
+		return files->count;
+	char path[PATH_MAX];
+	const char *slash = strrchr(name, '/');
+	size_t n = slash ? (size_t)(slash - name) : 0;
+	memcpy(path, name, n);
+	while (*target) {
+		size_t part = strcspn(target, "/");
+		if (part == 2 && !memcmp(target, "..", 2)) {
+			if (!n)
+				return files->count;
+			while (n && path[--n] != '/')
+				;
+		} else if (part && (part != 1 || *target != '.')) {
+			if (n)
+				path[n++] = '/';
+			if (n + part >= sizeof(path))
+				return files->count;
+			memcpy(path + n, target, part);
+			n += part;
+			path[n] = 0;
+			if (target[part] && !contains(files, path, true))
+				return files->count;
+		}
+		target += part;
+		target += strspn(target, "/");
+	}
+	path[n] = 0;
+	size_t pos = name_position(files, path);
+	if (pos == files->count || strcmp(files->names[pos], path) || contains(links, path, false))
+		return files->count;
+	return pos;
+}
+
+int scan_inventory(struct names *names, size_t **targets) {
+	*targets = NULL;
+	struct names links = {0};
 	FILE *paths = tmpfile();
-	if (!paths) {
+	struct selection files = {.generic = true, .inventory_links = tmpfile()};
+	int status = 1;
+	if (!paths || !files.inventory_links) {
 		perror("input inventory");
-		return 1;
+		goto done;
 	}
-	int status = scan_workspace(".", paths, &files);
-	if (!status && (fseek(paths, 0, SEEK_SET) || load_index(paths, names, 0))) {
-		fprintf(stderr, "distx: cannot load input inventory\n");
-		status = 1;
+	if (scan_workspace(".", paths, &files))
+		goto done;
+	if (fseek(paths, 0, SEEK_SET) || load_index(paths, names, 0) ||
+			fseek(files.inventory_links, 0, SEEK_SET) || load_index(files.inventory_links, &links, 0)) {
+		perror("distx: cannot load input inventory");
+		goto done;
 	}
-	fclose(paths);
+	/* Only reopen links that survived Git filtering. Snapshot their targets
+	 * before the traced command can change the project. */
+	if (links.count && names->count) {
+		*targets = calloc(names->count, sizeof(**targets));
+		if (!*targets) {
+			perror("input inventory");
+			goto done;
+		}
+		for (size_t i = 0; i < names->count; i++)
+			(*targets)[i] = i;
+		for (size_t i = 0; i < links.count; i++) {
+			char *name = links.names[i];
+			size_t pos = name_position(names, name);
+			if (pos == names->count || strcmp(names->names[pos], name))
+				continue;
+			char target[PATH_MAX + 1] = "";
+			int fd = open_input(AT_FDCWD, name, target);
+			if (fd >= 0)
+				close(fd);
+			if (!*target) {
+				fprintf(stderr, "distx: cannot read inventory symlink: %s\n", name);
+				goto done;
+			}
+			(*targets)[pos] = link_destination(names, &links, name, target);
+		}
+	}
+	status = 0;
+done:
+	free_names(&links);
+	if (files.inventory_links)
+		fclose(files.inventory_links);
+	if (paths)
+		fclose(paths);
 	return status;
 }
